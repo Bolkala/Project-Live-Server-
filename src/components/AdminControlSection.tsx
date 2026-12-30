@@ -18,7 +18,7 @@ import {
   adminUpdateSettingsApi,
   interpretApiError,
 } from '../lib/api';
-import { formatRelativeTime } from '../lib/utils';
+import { formatExactTimestamp, formatRelativeTime } from '../lib/utils';
 import { Avatar } from './Avatar';
 
 interface AdminControlSectionProps {
@@ -43,7 +43,7 @@ export function AdminControlSection({
   // Add member form
   const [newName, setNewName] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [newIsAdmin, setNewIsAdmin] = useState(false);
+  const [newIsAdmin, setNewIsAdmin] = useState(true);
   const [adding, setAdding] = useState(false);
 
   // Per-row action states
@@ -90,7 +90,7 @@ export function AdminControlSection({
       onUsersChange([created, ...users.filter((u) => u.id !== created.id)]);
       setNewName('');
       setNewPassword('');
-      setNewIsAdmin(false);
+      setNewIsAdmin(true);
       onToast('success', `Added member "${created.username}".`);
     } catch (err) {
       onAlert(interpretApiError(err, 'Adding member'));
@@ -161,9 +161,9 @@ export function AdminControlSection({
             <ShieldCheck className="w-4 h-4" aria-hidden="true" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-slate-100">Admin Control</h2>
+            <h2 className="text-base font-semibold text-slate-100">Admin Panel</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Manage workspace access switches, member accounts, and immediate blocks
+              All registered members, live status, access toggles, and immediate removal or blocking
             </p>
           </div>
         </div>
@@ -277,11 +277,11 @@ export function AdminControlSection({
           </form>
         </div>
 
-        {/* Members Table */}
+        {/* All Registered Members Table */}
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-slate-300 tracking-wide">
-              Members ({users.length})
+              All Registered Members ({users.length})
             </h3>
           </div>
 
@@ -291,101 +291,134 @@ export function AdminControlSection({
                 <thead>
                   <tr className="border-b border-slate-800 text-xs font-medium text-slate-400">
                     <th className="py-2.5 pl-4 pr-3">Member</th>
-                    <th className="py-2.5 px-3 whitespace-nowrap">Status</th>
-                    <th className="py-2.5 px-3 hidden sm:table-cell whitespace-nowrap">Joined</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Live Status</th>
+                    <th className="py-2.5 px-3 hidden md:table-cell whitespace-nowrap">Joined</th>
                     <th className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 text-sm">
-                  {users.map((user) => {
-                    const isSelf = user.id === currentUser.id;
-                    const isBusy = busyUserId === user.id;
+                  {users.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-10 text-center text-sm text-slate-400">
+                        No registered members yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    users.map((user) => {
+                      const isSelf = user.id === currentUser.id;
+                      const isBusy = busyUserId === user.id;
 
-                    return (
-                      <tr key={user.id} className="hover:bg-slate-800/30 transition-colors">
-                        <td className="py-3 pl-4 pr-3">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <Avatar name={user.username} src={user.avatar_url} size="sm" />
-                            <div className="min-w-0">
-                              <p className="text-sm font-medium text-slate-100 truncate">
-                                {user.username}
-                                {isSelf && (
-                                  <span className="ml-1.5 text-xs font-normal text-slate-400">
-                                    (You)
-                                  </span>
-                                )}
-                              </p>
-                              <p className="text-[11px] text-slate-400">
-                                {user.is_admin ? 'Admin' : 'Member'}
-                              </p>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 text-xs whitespace-nowrap">
-                          {user.is_blocked ? (
-                            <span className="text-red-400 font-medium">Blocked</span>
-                          ) : user.is_online ? (
-                            <span className="text-emerald-400 font-medium">Online</span>
-                          ) : (
-                            <span className="text-slate-400">Offline</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-3 hidden sm:table-cell text-xs font-mono tabular-nums text-slate-400 whitespace-nowrap">
-                          {user.created_at ? formatRelativeTime(user.created_at) : '—'}
-                        </td>
-                        <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            {!isSelf && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleToggleRole(user)}
-                                  className="px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:bg-slate-800 transition-colors disabled:opacity-50"
-                                >
-                                  {user.is_admin ? 'Demote' : 'Make Admin'}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleToggleBlocked(user)}
-                                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors disabled:opacity-50 ${
-                                    user.is_blocked
-                                      ? 'text-emerald-400 hover:bg-emerald-950/40'
-                                      : 'text-amber-400 hover:bg-amber-950/40'
-                                  }`}
-                                >
-                                  {user.is_blocked ? (
-                                    <>
-                                      <CheckCircle2 className="w-3 h-3" />
-                                      Unblock
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Ban className="w-3 h-3" />
-                                      Block
-                                    </>
+                      return (
+                        <tr key={user.id} className="hover:bg-slate-800/30 transition-colors">
+                          <td className="py-3 pl-4 pr-3">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <Avatar name={user.username} src={user.avatar_url} size="sm" />
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-slate-100 truncate">
+                                  {user.username}
+                                  {isSelf && (
+                                    <span className="ml-1.5 text-xs font-normal text-slate-400">
+                                      (You)
+                                    </span>
                                   )}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => setDeleteTarget(user)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md text-red-400 hover:bg-red-950/40 transition-colors disabled:opacity-50"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  Remove
-                                </button>
-                              </>
+                                </p>
+                                <p className="text-[11px] text-slate-400">
+                                  {user.is_admin ? 'Admin' : 'Member'}
+                                  {user.created_at && (
+                                    <span className="md:hidden">
+                                      {' '}· {formatExactTimestamp(user.created_at)}
+                                    </span>
+                                  )}
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-xs whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              {user.is_online && !user.is_blocked ? (
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 font-medium">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                                  Active
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-700/40 border border-slate-600/40 text-slate-300 font-medium">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                                  Inactive
+                                </span>
+                              )}
+                              {user.is_blocked && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-red-950/60 border border-red-800/50 text-red-300 font-medium">
+                                  Blocked
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 hidden md:table-cell text-xs font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                            {user.created_at ? (
+                              <div>
+                                <p className="text-slate-300">{formatExactTimestamp(user.created_at)}</p>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  {formatRelativeTime(user.created_at)}
+                                </p>
+                              </div>
+                            ) : (
+                              '—'
                             )}
-                            {isSelf && (
-                              <span className="text-[11px] text-slate-500">Protected</span>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                          </td>
+                          <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              {!isSelf && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleToggleRole(user)}
+                                    className="px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:bg-slate-800 transition-colors disabled:opacity-50"
+                                  >
+                                    {user.is_admin ? 'Demote' : 'Make Admin'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleToggleBlocked(user)}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors disabled:opacity-50 ${
+                                      user.is_blocked
+                                        ? 'border-emerald-700/50 text-emerald-400 hover:bg-emerald-950/40'
+                                        : 'border-amber-700/40 text-amber-400 hover:bg-amber-950/40'
+                                    }`}
+                                  >
+                                    {user.is_blocked ? (
+                                      <>
+                                        <CheckCircle2 className="w-3 h-3" />
+                                        Unblock
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Ban className="w-3 h-3" />
+                                        Block
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => setDeleteTarget(user)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-red-800/50 text-red-400 hover:bg-red-950/40 transition-colors disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    Remove Member
+                                  </button>
+                                </>
+                              )}
+                              {isSelf && (
+                                <span className="text-[11px] text-slate-500 px-2">Current Admin</span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>

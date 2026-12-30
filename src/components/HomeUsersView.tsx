@@ -1,68 +1,57 @@
 import { useMemo, useState } from 'react';
-import { Search, Users } from 'lucide-react';
+import { Search, ShieldCheck, Users } from 'lucide-react';
 import type { AppUser } from '../types';
 import { formatExactTimestamp, formatRelativeTime } from '../lib/utils';
 import { Avatar } from './Avatar';
 
 interface HomeUsersViewProps {
   users: AppUser[];
-  onlineUserIds: Set<string>;
   currentUserId: string;
+  isAdmin: boolean;
   loading: boolean;
+  onOpenAdminPanel: () => void;
 }
-
-type StatusFilter = 'all' | 'online' | 'offline';
 
 export function HomeUsersView({
   users,
-  onlineUserIds,
   currentUserId,
+  isAdmin,
   loading,
+  onOpenAdminPanel,
 }: HomeUsersViewProps) {
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<StatusFilter>('all');
 
-  const enrichedUsers = useMemo(() => {
+  // Show ONLY currently logged-in (active) non-blocked members
+  const activeUsers = useMemo(() => {
     return users
-      .map((u) => ({
-        ...u,
-        active: Boolean(u.is_online) || onlineUserIds.has(u.id),
-      }))
+      .filter((u) => Boolean(u.is_online) && !u.is_blocked)
       .sort((a, b) => {
-        if (a.active !== b.active) return a.active ? -1 : 1;
+        if (a.id === currentUserId) return -1;
+        if (b.id === currentUserId) return 1;
         const timeA = a.created_at ? new Date(a.created_at).getTime() || 0 : 0;
         const timeB = b.created_at ? new Date(b.created_at).getTime() || 0 : 0;
         return timeB - timeA;
       });
-  }, [users, onlineUserIds]);
-
-  const onlineCount = useMemo(
-    () => enrichedUsers.filter((u) => u.active).length,
-    [enrichedUsers]
-  );
-
-  const offlineCount = enrichedUsers.length - onlineCount;
+  }, [users, currentUserId]);
 
   const filteredUsers = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return enrichedUsers.filter((u) => {
-      if (filter === 'online' && !u.active) return false;
-      if (filter === 'offline' && u.active) return false;
-      if (!q) return true;
-      return u.username.toLowerCase().includes(q);
-    });
-  }, [enrichedUsers, query, filter]);
+    if (!q) return activeUsers;
+    return activeUsers.filter((u) => u.username.toLowerCase().includes(q));
+  }, [activeUsers, query]);
 
   return (
     <div className="space-y-6 animate-fade-in">
-      {/* Header summary */}
+      {/* Header summary + prominent Admin Panel button */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-50">
-            Team Directory
+            Active Members
           </h1>
           <p className="text-sm text-slate-400 mt-1 tabular-nums">
-            {enrichedUsers.length} registered · {onlineCount} online · {offlineCount} offline
+            {activeUsers.length === 1
+              ? '1 member currently logged in'
+              : `${activeUsers.length} members currently logged in`}
           </p>
         </div>
 
@@ -76,43 +65,25 @@ export function HomeUsersView({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search members..."
+              placeholder="Search active members..."
               className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-800 bg-[#11161f] text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 outline-none"
             />
           </div>
 
-          <div
-            role="tablist"
-            aria-label="Filter member status"
-            className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#11161f] border border-slate-800 self-start"
-          >
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'online', label: 'Online' },
-                { id: 'offline', label: 'Offline' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                role="tab"
-                type="button"
-                aria-selected={filter === tab.id}
-                onClick={() => setFilter(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  filter === tab.id
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdminPanel}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0 shadow-sm"
+            >
+              <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+              <span>Admin Panel</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Live Users List */}
+      {/* Live Active Users List */}
       {loading ? (
         <div className="rounded-xl border border-slate-800 bg-[#11161f] divide-y divide-slate-800/80">
           {[1, 2, 3].map((n) => (
@@ -132,12 +103,12 @@ export function HomeUsersView({
             <Users className="w-6 h-6" aria-hidden="true" />
           </div>
           <h2 className="text-base font-semibold text-slate-100">
-            {users.length === 0 ? 'No registered users yet' : 'No matching members'}
+            {activeUsers.length === 0 ? 'No active members right now' : 'No matching active members'}
           </h2>
           <p className="text-sm text-slate-400 mt-1.5">
-            {users.length === 0
-              ? 'New accounts registered in public.app_users will appear here live.'
-              : 'Try another search query or status filter.'}
+            {activeUsers.length === 0
+              ? 'Only currently logged-in members appear on the Home page.'
+              : 'Try another search query.'}
           </p>
         </div>
       ) : (
@@ -154,9 +125,7 @@ export function HomeUsersView({
                     <Avatar name={user.username} src={user.avatar_url} size="md" />
                     <span
                       aria-hidden="true"
-                      className={`absolute bottom-0 right-0 w-3 h-3 rounded-full ring-2 ring-[#11161f] ${
-                        user.active ? 'bg-emerald-500' : 'bg-slate-500'
-                      }`}
+                      className="absolute bottom-0 right-0 w-3 h-3 rounded-full ring-2 ring-[#11161f] bg-emerald-500"
                     />
                   </div>
 
@@ -170,11 +139,6 @@ export function HomeUsersView({
                           Admin
                         </span>
                       )}
-                      {user.is_blocked && (
-                        <span className="text-xs font-medium text-red-400 shrink-0">
-                          Blocked
-                        </span>
-                      )}
                       {isSelf && (
                         <span className="text-xs text-slate-400 shrink-0">You</span>
                       )}
@@ -182,21 +146,14 @@ export function HomeUsersView({
                     <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums truncate">
                       {user.created_at
                         ? `Joined ${formatExactTimestamp(user.created_at)} · ${formatRelativeTime(user.created_at)}`
-                        : 'Joined date unavailable'}
+                        : 'Currently logged in'}
                     </p>
                   </div>
                 </div>
 
-                <div className="inline-flex items-center gap-2 text-xs font-medium shrink-0">
-                  <span
-                    aria-hidden="true"
-                    className={`w-2 h-2 rounded-full ${
-                      user.active ? 'bg-emerald-500' : 'bg-slate-500'
-                    }`}
-                  />
-                  <span className={user.active ? 'text-emerald-400' : 'text-slate-400'}>
-                    {user.active ? 'Online' : 'Offline'}
-                  </span>
+                <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-xs font-medium text-emerald-400 shrink-0 whitespace-nowrap">
+                  <span aria-hidden="true" className="w-2 h-2 rounded-full bg-emerald-500" />
+                  <span>Active</span>
                 </div>
               </div>
             );

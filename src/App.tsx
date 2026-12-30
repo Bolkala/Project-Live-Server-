@@ -8,16 +8,21 @@ import {
   UserCircle2,
   LogOut,
   ShieldCheck,
+  ArrowLeft,
 } from 'lucide-react';
 import {
   ApiError,
+  clearStoredUser,
   createItemApi,
   deleteItemApi,
   fetchCurrentSession,
   fetchDiagnostics,
   fetchSyncState,
+  fetchUserStatus,
   interpretApiError,
+  loadStoredUser,
   logoutAccount,
+  saveStoredUser,
   updateItemApi,
   uploadFileProxy,
 } from './lib/api';
@@ -39,6 +44,7 @@ import { HomeUsersView } from './components/HomeUsersView';
 import { FilesHubView } from './components/FilesHubView';
 import { PlaceholderView } from './components/PlaceholderView';
 import { SettingsModulesView } from './components/SettingsModulesView';
+import { AdminControlSection } from './components/AdminControlSection';
 import { ItemModal, type ItemFormPayload } from './components/ItemModal';
 import { ItemDetailModal } from './components/ItemDetailModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
@@ -51,7 +57,7 @@ const NAV_TABS: Array<{ id: WorkspaceView; label: string; icon: typeof Home }> =
   { id: 'setting', label: 'Setting', icon: Settings },
 ];
 
-const SYNC_INTERVAL_MS = 3000;
+const SYNC_INTERVAL_MS = 6000;
 
 export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
@@ -159,6 +165,7 @@ export default function App() {
   }, []);
 
   const forceLogout = useCallback((notice: string) => {
+    clearStoredUser();
     setCurrentUser(null);
     setUsers([]);
     setItems([]);
@@ -172,21 +179,71 @@ export default function App() {
     prevItemIdsRef.current = new Set();
   }, []);
 
-  // Check existing HttpOnly session cookie on page load
+  // Restore session on page load: never auto-logout due to expiry timers or network hiccups.
+  // Only clear localStorage & sign out if the user row was deleted or is_blocked === true.
   useEffect(() => {
     let active = true;
     async function restore() {
+      const stored = loadStoredUser();
       try {
         const session = await fetchCurrentSession();
         if (!active) return;
+        saveStoredUser(session.user);
         setCurrentUser(session.user);
         setSettings(session.settings);
       } catch (err) {
         if (!active) return;
         if (err instanceof ApiError && err.code === 'BLOCKED') {
+          clearStoredUser();
           setAuthNotice('Your account has been blocked by the Admin');
+          setCurrentUser(null);
+        } else if (err instanceof ApiError && err.code === 'USER_REMOVED') {
+          clearStoredUser();
+          setAuthNotice('Your account has been removed by the Admin');
+          setCurrentUser(null);
+        } else if (stored) {
+          // Verify existence / block status strictly by stored user id before ever logging out
+          try {
+            const status = await fetchUserStatus(stored.id);
+            if (!active) return;
+            if (!status.exists) {
+              clearStoredUser();
+              setAuthNotice('Your account has been removed by the Admin');
+              setCurrentUser(null);
+            } else if (status.is_blocked) {
+              clearStoredUser();
+              setAuthNotice('Your account has been blocked by the Admin');
+              setCurrentUser(null);
+            } else {
+              // Keep user signed in with their real persisted identity
+              setCurrentUser({
+                id: stored.id,
+                username: stored.username,
+                avatar_url: null,
+                theme_preference: 'dark',
+                is_online: true,
+                is_admin: true,
+                is_blocked: false,
+                created_at: null,
+              });
+            }
+          } catch {
+            // Temporary network hiccup: keep user signed in using stored real identity
+            if (!active) return;
+            setCurrentUser({
+              id: stored.id,
+              username: stored.username,
+              avatar_url: null,
+              theme_preference: 'dark',
+              is_online: true,
+              is_admin: true,
+              is_blocked: false,
+              created_at: null,
+            });
+          }
+        } else {
+          setCurrentUser(null);
         }
-        setCurrentUser(null);
       } finally {
         if (active) setAuthChecking(false);
       }
@@ -197,6 +254,22 @@ export default function App() {
     };
   }, []);
 
+  const verifyStoredStatusOrKeep = useCallback(
+    async (userId: string) => {
+      try {
+        const status = await fetchUserStatus(userId);
+        if (!status.exists) {
+          forceLogout('Your account has been removed by the Admin');
+        } else if (status.is_blocked) {
+          forceLogout('Your account has been blocked by the Admin');
+        }
+      } catch {
+        // Ignore temporary network hiccups — never force-logout on transient failures
+      }
+    },
+    [forceLogout]
+  );
+
   const runSync = useCallback(
     async (isInitial = false) => {
       if (isInitial) {
@@ -205,6 +278,11 @@ export default function App() {
       }
       try {
         const data = await fetchSyncState();
+        if (data.currentUser.is_blocked) {
+          forceLogout('Your account has been blocked by the Admin');
+          return;
+        }
+        saveStoredUser(data.currentUser);
         setCurrentUser(data.currentUser);
         setUsers(data.users);
         setSettings(data.settings);
@@ -236,7 +314,11 @@ export default function App() {
             return;
           }
           if (err.code === 'UNAUTHENTICATED') {
-            forceLogout('Your session expired. Please sign in again.');
+            const stored = loadStoredUser();
+            if (stored) {
+              await verifyStoredStatusOrKeep(stored.id);
+            }
+            setSyncStatus('error');
             return;
           }
         }
@@ -253,7 +335,7 @@ export default function App() {
         }
       }
     },
-    [forceLogout, triggerFlash]
+    [forceLogout, triggerFlash, verifyStoredStatusOrKeep]
   );
 
   // Live polling sync while signed in (immediately catches Admin blocks, removals, new users & files)
@@ -300,27 +382,25 @@ export default function App() {
     }
   }, []);
 
-  const onlineUserIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const u of users) {
-      if (u.is_online && !u.is_blocked) ids.add(u.id);
+  // Top-right active counter strictly reflects members with is_online === true (non-blocked)
+  const activeOnlineCount = useMemo(() => {
+    if (usersLoading && users.length === 0 && currentUser?.is_online && !currentUser.is_blocked) {
+      return 1;
     }
-    if (currentUser && !currentUser.is_blocked) ids.add(currentUser.id);
-    return ids;
-  }, [users, currentUser]);
+    return users.filter((u) => Boolean(u.is_online) && !u.is_blocked).length;
+  }, [users, usersLoading, currentUser]);
 
   const handleAuthenticated = useCallback(
     (user: AppUser, isNewRegistration: boolean) => {
       setAuthNotice(null);
       setAlert(null);
+      saveStoredUser(user);
       setCurrentUser(user);
       setActiveTab('home');
       addToast(
         'success',
         isNewRegistration
-          ? user.is_admin
-            ? `Welcome, ${user.username}! You are registered as Admin.`
-            : `Welcome, ${user.username}! Account registered.`
+          ? `Welcome, ${user.username}! Account registered as Admin.`
           : `Signed in as ${user.username}.`
       );
     },
@@ -334,6 +414,7 @@ export default function App() {
     } catch {
       // Clear local UI state regardless
     }
+    clearStoredUser();
     setCurrentUser(null);
     setUsers([]);
     setItems([]);
@@ -530,7 +611,7 @@ export default function App() {
                 <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60 animate-ping" />
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
               </span>
-              <span>{onlineUserIds.size} Online</span>
+              <span>{activeOnlineCount} Online</span>
             </button>
 
             <div className="relative" ref={accountMenuRef}>
@@ -565,17 +646,12 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setAccountMenuOpen(false);
-                        setActiveTab('setting');
-                        window.setTimeout(() => {
-                          document
-                            .getElementById('admin-control')
-                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                        }, 60);
+                        setActiveTab('admin');
                       }}
                       className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-emerald-400 hover:bg-slate-800/80 transition-colors"
                     >
                       <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-                      Admin Control
+                      Admin Panel
                     </button>
                   )}
 
@@ -657,10 +733,33 @@ export default function App() {
         {activeTab === 'home' && (
           <HomeUsersView
             users={users}
-            onlineUserIds={onlineUserIds}
             currentUserId={currentUser.id}
+            isAdmin={Boolean(currentUser.is_admin)}
             loading={usersLoading}
+            onOpenAdminPanel={() => setActiveTab('admin')}
           />
+        )}
+
+        {activeTab === 'admin' && currentUser.is_admin && (
+          <div className="space-y-4 animate-fade-in">
+            <button
+              type="button"
+              onClick={() => setActiveTab('home')}
+              className="inline-flex items-center gap-2 text-sm font-medium text-slate-400 hover:text-slate-100 transition-colors"
+            >
+              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+              Back to Active Members
+            </button>
+            <AdminControlSection
+              currentUser={currentUser}
+              users={users}
+              settings={settings}
+              onUsersChange={setUsers}
+              onSettingsChange={setSettings}
+              onAlert={(nextAlert) => setAlert(nextAlert)}
+              onToast={addToast}
+            />
+          </div>
         )}
 
         {activeTab === 'files' && (

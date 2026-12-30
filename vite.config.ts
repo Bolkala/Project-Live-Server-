@@ -1,14 +1,111 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
+import type {IncomingMessage, ServerResponse} from 'http';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+interface ApiHandlerResult {
+  statusCode?: number;
+  headers?: Record<string, string | number | boolean | undefined>;
+  body?: string;
+  isBase64Encoded?: boolean;
+}
+
+function readRawBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+export default defineConfig(({mode}) => {
+  // Populate server-side process.env from .env files without exposing keys to client bundles.
+  const loaded = loadEnv(mode, process.cwd(), '');
+  for (const key of ['SUPABASE_URL', 'SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', 'SESSION_SECRET']) {
+    if (!process.env[key] && loaded[key]) {
+      process.env[key] = loaded[key];
+    }
+  }
+
   return {
     plugins: [
       react(),
       tailwindcss(),
+      // Handles /api/* directly during standalone Vite dev/preview using the same Netlify handler.
+      // When served through server.ts, Express handles /api/* before reaching Vite middlewares.
+      {
+        name: 'api-proxy-middleware',
+        apply: 'serve',
+        configureServer(server) {
+          server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+            const rawUrl = req.url || '/';
+            if (!rawUrl.startsWith('/api/')) {
+              next();
+              return;
+            }
+            void (async () => {
+              try {
+                const mod = (await import('./netlify/functions/api.js')) as {
+                  handler: (event: Record<string, unknown>) => Promise<ApiHandlerResult>;
+                };
+                const parsedUrl = new URL(rawUrl, 'http://localhost');
+                const queryStringParameters: Record<string, string> = {};
+                parsedUrl.searchParams.forEach((value, key) => {
+                  queryStringParameters[key] = value;
+                });
+
+                const headers: Record<string, string> = {};
+                for (const [key, val] of Object.entries(req.headers)) {
+                  if (typeof val === 'string') headers[key] = val;
+                  else if (Array.isArray(val)) headers[key] = val.join(', ');
+                }
+
+                const method = (req.method || 'GET').toUpperCase();
+                const body =
+                  method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
+                    ? undefined
+                    : await readRawBody(req);
+
+                const result = await mod.handler({
+                  httpMethod: method,
+                  path: parsedUrl.pathname,
+                  headers,
+                  queryStringParameters,
+                  body,
+                  isBase64Encoded: false,
+                });
+
+                res.statusCode = result.statusCode || 200;
+                if (result.headers) {
+                  for (const [key, val] of Object.entries(result.headers)) {
+                    if (val !== undefined) {
+                      res.setHeader(key, String(val));
+                    }
+                  }
+                }
+                if (result.isBase64Encoded && result.body) {
+                  res.end(Buffer.from(result.body, 'base64'));
+                } else {
+                  res.end(result.body ?? '');
+                }
+              } catch (err) {
+                res.statusCode = 500;
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                res.end(
+                  JSON.stringify({
+                    error: err instanceof Error ? err.message : 'Internal API proxy error.',
+                  })
+                );
+              }
+            })();
+          });
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

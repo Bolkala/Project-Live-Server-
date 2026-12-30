@@ -7,6 +7,53 @@ import type {
 } from '../types';
 
 export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const ACTIVE_USER_STORAGE_KEY = 'pls_active_user';
+
+export interface StoredUserIdentity {
+  id: string;
+  username: string;
+}
+
+export function saveStoredUser(user: Pick<AppUser, 'id' | 'username'>): void {
+  try {
+    const payload: StoredUserIdentity = { id: user.id, username: user.username };
+    window.localStorage.setItem(ACTIVE_USER_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // localStorage may be unavailable
+  }
+}
+
+export function loadStoredUser(): StoredUserIdentity | null {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_USER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof (parsed as StoredUserIdentity).id === 'string' &&
+      (parsed as StoredUserIdentity).id.trim().length > 0 &&
+      typeof (parsed as StoredUserIdentity).username === 'string' &&
+      (parsed as StoredUserIdentity).username.trim().length > 0
+    ) {
+      return {
+        id: (parsed as StoredUserIdentity).id.trim(),
+        username: (parsed as StoredUserIdentity).username.trim(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearStoredUser(): void {
+  try {
+    window.localStorage.removeItem(ACTIVE_USER_STORAGE_KEY);
+  } catch {
+    // localStorage may be unavailable
+  }
+}
 
 // In-memory session token fallback (never stored in localStorage/sessionStorage).
 // Persistent refresh sessions use HttpOnly cookies set by /api/auth/*.
@@ -201,6 +248,14 @@ export async function fetchCurrentSession(): Promise<{
   settings: SystemSettings;
 }> {
   return apiRequest('/me');
+}
+
+export async function fetchUserStatus(userId: string): Promise<{
+  exists: boolean;
+  is_blocked: boolean;
+  is_online: boolean;
+}> {
+  return apiRequest(`/auth/status?id=${encodeURIComponent(userId)}`);
 }
 
 /* ---------------- Sync & File Uploads ---------------- */

@@ -5,13 +5,21 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 const SESSION_COOKIE_NAME = 'pls_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
-// Ephemeral fallback secret per process when SESSION_SECRET env var is unset
+// Ephemeral fallback secret only used if neither SESSION_SECRET nor Supabase key is set
 const EPHEMERAL_SECRET = crypto.randomBytes(32);
 
 function getSessionSecret() {
   const configured = (process.env.SESSION_SECRET || '').trim();
   if (configured.length >= 16) {
     return Buffer.from(configured, 'utf8');
+  }
+  const serverKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  if (serverKey) {
+    return crypto.createHmac('sha256', serverKey).update('pls-session-key-v1').digest();
   }
   return EPHEMERAL_SECRET;
 }
@@ -259,10 +267,11 @@ function verifySessionToken(token) {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
 
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-    if (!payload || typeof payload.uid !== 'string' || typeof payload.exp !== 'number') {
+    if (!payload || typeof payload.uid !== 'string') {
       return null;
     }
-    if (Date.now() > payload.exp) return null;
+    // Sessions stay valid permanently until explicit logout, Admin block, or Admin deletion
+    // (live existence and is_blocked checks always run against public.app_users).
     return payload;
   } catch {
     return null;
@@ -699,14 +708,14 @@ export async function handler(event) {
         });
       }
 
-      // Insert strictly valid columns per schema spec
+      // Insert strictly valid columns per schema spec; every new user defaults to is_admin: true
       const insertPayload = {
         username: cleanName,
         password: hashPassword(rawPassword),
         avatar_url: sanitizeAvatarInput(body.avatar_url),
         theme_preference: 'dark',
         is_online: true,
-        is_admin: isFirstUser,
+        is_admin: true,
       };
 
       const insertRes = await sbRest(cfg, 'app_users', {
@@ -806,6 +815,30 @@ export async function handler(event) {
         { user: safeUser, token },
         { 'Set-Cookie': buildSessionCookie(token, event.headers) }
       );
+    }
+
+    /* ---------- GET /api/auth/status ---------- */
+    if (method === 'GET' && route === '/auth/status') {
+      const userId = String(event.queryStringParameters?.id || '').trim();
+      if (!userId) {
+        return jsonResponse(400, { error: 'Missing user id parameter.' });
+      }
+      const res = await sbRest(
+        cfg,
+        `app_users?select=id,is_online,is_blocked&id=${eqFilter(userId)}&limit=1`
+      );
+      if (!res.ok) {
+        return jsonResponse(500, { error: res.error });
+      }
+      const row = Array.isArray(res.data) ? res.data[0] : null;
+      if (!row) {
+        return jsonResponse(200, { exists: false, is_blocked: false, is_online: false });
+      }
+      return jsonResponse(200, {
+        exists: true,
+        is_blocked: Boolean(row.is_blocked),
+        is_online: Boolean(row.is_online),
+      });
     }
 
     /* ---------- POST /api/auth/logout ---------- */

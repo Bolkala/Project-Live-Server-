@@ -33,7 +33,7 @@ export type SyncStatus =
   | 'offline'
   | 'error';
 
-export type WorkspaceView = 'home' | 'files' | 'chat' | 'project' | 'setting';
+export type WorkspaceView = 'home' | 'files' | 'chat' | 'project' | 'setting' | 'admin';
 
 export type FileCategory = 'all' | 'image' | 'document' | 'media' | 'other';
 
