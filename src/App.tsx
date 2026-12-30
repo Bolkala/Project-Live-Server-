@@ -1,207 +1,163 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
+  Home,
   FolderOpen,
-  Users,
+  MessageSquare,
+  FolderKanban,
   Settings,
-  Plus,
-  RefreshCw,
-  Menu,
-  X,
-  Sun,
-  Moon,
-  Radio,
+  UserCircle2,
+  LogOut,
 } from 'lucide-react';
 import {
   deleteFileFromBucket,
   interpretSupabaseError,
   runConnectionDiagnostics,
+  setUserOnlineStatus,
   supabase,
   uploadFileToBucket,
 } from './lib/supabase';
-import { generateUuid } from './lib/utils';
 import type {
   AppAlert,
   AppItem,
   AppUser,
   ConnectionDiagnostics,
-  LiveEventMeta,
   RealtimeStatus,
-  ThemePreference,
   ToastMessage,
   WorkspaceView,
 } from './types';
 import { Avatar } from './components/Avatar';
-import { ConnectionBadge } from './components/ConnectionBadge';
 import { AlertBanner } from './components/AlertBanner';
 import { ToastContainer } from './components/ToastContainer';
+import { AuthScreen } from './components/AuthScreen';
+import { HomeUsersView } from './components/HomeUsersView';
+import { FilesHubView } from './components/FilesHubView';
+import { PlaceholderView } from './components/PlaceholderView';
+import { SettingsModulesView } from './components/SettingsModulesView';
 import { ItemModal, type ItemFormPayload } from './components/ItemModal';
-import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { ItemDetailModal } from './components/ItemDetailModal';
-import { LiveFeedView } from './components/LiveFeedView';
-import { FilesView } from './components/FilesView';
-import { TeamView } from './components/TeamView';
-import { SettingsView } from './components/SettingsView';
+import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 
-const STORAGE_ACTIVE_USER_ID_KEY = 'pls_active_user_id';
-const STORAGE_LOCAL_PROFILE_KEY = 'pls_local_profile';
-const STORAGE_THEME_KEY = 'pls_theme_preference';
+const SESSION_USER_KEY = 'pls_session_user';
 
-function readInitialTheme(): ThemePreference {
-  try {
-    const saved = localStorage.getItem(STORAGE_THEME_KEY);
-    if (saved === 'dark' || saved === 'light') return saved;
-  } catch {
-    // Ignore storage access failures
-  }
-  return 'light';
-}
-
-function readLocalProfile(fallbackTheme: ThemePreference): AppUser {
-  try {
-    const raw = localStorage.getItem(STORAGE_LOCAL_PROFILE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<AppUser>;
-      if (parsed.id && parsed.username) {
-        return {
-          id: parsed.id,
-          username: parsed.username,
-          avatar_url: parsed.avatar_url ?? null,
-          theme_preference:
-            parsed.theme_preference === 'dark' || parsed.theme_preference === 'light'
-              ? parsed.theme_preference
-              : fallbackTheme,
-        };
-      }
-    }
-  } catch {
-    // Ignore storage errors
-  }
-
-  let id = generateUuid();
-  try {
-    const existingId = localStorage.getItem(STORAGE_ACTIVE_USER_ID_KEY);
-    if (existingId) id = existingId;
-    else localStorage.setItem(STORAGE_ACTIVE_USER_ID_KEY, id);
-  } catch {
-    // Ignore storage errors
-  }
-
-  return {
-    id,
-    username: 'Workspace Member',
-    avatar_url: null,
-    theme_preference: fallbackTheme,
-  };
-}
-
-function persistLocalProfile(user: AppUser): void {
-  try {
-    localStorage.setItem(STORAGE_ACTIVE_USER_ID_KEY, user.id);
-    localStorage.setItem(STORAGE_LOCAL_PROFILE_KEY, JSON.stringify(user));
-    localStorage.setItem(STORAGE_THEME_KEY, user.theme_preference);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-const NAV_ITEMS: Array<{
-  id: WorkspaceView;
-  label: string;
-  title: string;
-  subtitle: string;
-  icon: typeof Activity;
-}> = [
-  {
-    id: 'feed',
-    label: 'Live Feed',
-    title: 'Live Feed',
-    subtitle: 'Real-time records synced from public.app_items',
-    icon: Activity,
-  },
-  {
-    id: 'files',
-    label: 'Files',
-    title: 'Files',
-    subtitle: 'Shared attachments stored in the app-files bucket',
-    icon: FolderOpen,
-  },
-  {
-    id: 'team',
-    label: 'Team',
-    title: 'Team',
-    subtitle: 'Profiles synced with public.app_users',
-    icon: Users,
-  },
-  {
-    id: 'settings',
-    label: 'Settings',
-    title: 'Settings',
-    subtitle: 'Profile preferences and live connection diagnostics',
-    icon: Settings,
-  },
+const NAV_TABS: Array<{ id: WorkspaceView; label: string; icon: typeof Home }> = [
+  { id: 'home', label: 'Home', icon: Home },
+  { id: 'files', label: 'Files', icon: FolderOpen },
+  { id: 'chat', label: 'Chat', icon: MessageSquare },
+  { id: 'project', label: 'Project', icon: FolderKanban },
+  { id: 'setting', label: 'Setting', icon: Settings },
 ];
 
+function readSessionUser(): AppUser | null {
+  try {
+    const raw = localStorage.getItem(SESSION_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AppUser>;
+    if (!parsed?.id || !parsed?.username) return null;
+    return {
+      id: parsed.id,
+      username: parsed.username,
+      avatar_url: parsed.avatar_url ?? null,
+      theme_preference: 'dark',
+      is_online: true,
+      created_at: parsed.created_at ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionUser(user: AppUser): void {
+  try {
+    const safeCopy: AppUser = {
+      id: user.id,
+      username: user.username,
+      avatar_url: user.avatar_url ?? null,
+      theme_preference: user.theme_preference ?? 'dark',
+      is_online: true,
+      created_at: user.created_at ?? null,
+    };
+    localStorage.setItem(SESSION_USER_KEY, JSON.stringify(safeCopy));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearSessionUser(): void {
+  try {
+    localStorage.removeItem(SESSION_USER_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export default function App() {
-  const [initialTheme] = useState<ThemePreference>(() => readInitialTheme());
-  const [activeView, setActiveView] = useState<WorkspaceView>('feed');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AppUser | null>(() => readSessionUser());
+  const [activeTab, setActiveTab] = useState<WorkspaceView>('home');
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
+  const [users, setUsers] = useState<AppUser[]>([]);
+  const [usersLoading, setUsersLoading] = useState(true);
+  const [presenceUserIds, setPresenceUserIds] = useState<Set<string>>(new Set());
 
   const [items, setItems] = useState<AppItem[]>([]);
   const [itemsLoading, setItemsLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const [users, setUsers] = useState<AppUser[]>([]);
-  const [activeUser, setActiveUser] = useState<AppUser>(() => readLocalProfile(initialTheme));
-  const [theme, setTheme] = useState<ThemePreference>(initialTheme);
+  const [flashedIds, setFlashedIds] = useState<Set<string>>(new Set());
 
   const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('connecting');
-  const [realtimeKey, setRealtimeKey] = useState(0);
-  const [lastLiveEvent, setLastLiveEvent] = useState<LiveEventMeta | null>(null);
-  const [flashedIds, setFlashedIds] = useState<Set<string>>(new Set());
+  const [diagnostics, setDiagnostics] = useState<ConnectionDiagnostics | null>(null);
+  const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
 
   const [alert, setAlert] = useState<AppAlert | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const [diagnostics, setDiagnostics] = useState<ConnectionDiagnostics | null>(null);
-  const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
-  const [expandSql, setExpandSql] = useState(false);
-
-  // Modal state
-  const [itemModalOpen, setItemModalOpen] = useState(false);
-  const [itemModalMode, setItemModalMode] = useState<'create' | 'edit'>('create');
-  const [editingItem, setEditingItem] = useState<AppItem | null>(null);
-  const [itemSubmitting, setItemSubmitting] = useState(false);
+  // Upload / Edit / Detail / Delete state for Files tab
+  const [uploadSubmitting, setUploadSubmitting] = useState(false);
   const [uploadStep, setUploadStep] = useState<string | null>(null);
-
+  const [editingItem, setEditingItem] = useState<AppItem | null>(null);
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editSubmitting, setEditSubmitting] = useState(false);
   const [detailItem, setDetailItem] = useState<AppItem | null>(null);
   const [deletingTarget, setDeletingTarget] = useState<AppItem | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
 
-  const activeUserIdRef = useRef(activeUser.id);
-  const hasConnectedOnceRef = useRef(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
   const flashTimersRef = useRef<Map<string, number>>(new Map());
+  const currentUserIdRef = useRef<string | null>(currentUser?.id ?? null);
 
   useEffect(() => {
-    activeUserIdRef.current = activeUser.id;
-  }, [activeUser.id]);
+    currentUserIdRef.current = currentUser?.id ?? null;
+  }, [currentUser?.id]);
 
-  // Apply Tailwind v4 `.dark` class cleanly to <html>
+  // Enforce Dark Mode as default across entire app
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
-    try {
-      localStorage.setItem(STORAGE_THEME_KEY, theme);
-    } catch {
-      // Ignore storage errors
-    }
-  }, [theme]);
+    document.documentElement.classList.add('dark');
+  }, []);
+
+  // Close account dropdown on outside click or Escape
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const handleClick = (e: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAccountMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClick);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleClick);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [accountMenuOpen]);
 
   const addToast = useCallback((type: ToastMessage['type'], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3800);
+    }, 3600);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -214,8 +170,8 @@ export default function App() {
       next.add(id);
       return next;
     });
-    const prevTimer = flashTimersRef.current.get(id);
-    if (prevTimer) window.clearTimeout(prevTimer);
+    const existingTimer = flashTimersRef.current.get(id);
+    if (existingTimer) window.clearTimeout(existingTimer);
     const timer = window.setTimeout(() => {
       setFlashedIds((prev) => {
         const next = new Set(prev);
@@ -234,6 +190,47 @@ export default function App() {
     };
   }, []);
 
+  const fetchUsers = useCallback(async (isInitial = false) => {
+    if (isInitial) setUsersLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('app_users')
+        .select('id, username, avatar_url, theme_preference, is_online, created_at')
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        setAlert(interpretSupabaseError(error, 'Loading users'));
+        return;
+      }
+
+      const rows = (data ?? []) as AppUser[];
+      setUsers(rows);
+
+      // Sync current session profile if still present in DB
+      const uid = currentUserIdRef.current;
+      if (uid) {
+        const found = rows.find((u) => u.id === uid);
+        if (found) {
+          setCurrentUser((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  username: found.username,
+                  avatar_url: found.avatar_url,
+                  created_at: found.created_at ?? prev.created_at,
+                }
+              : prev
+          );
+          saveSessionUser({ ...found, is_online: true });
+        }
+      }
+    } catch (err) {
+      setAlert(interpretSupabaseError(err, 'Loading users'));
+    } finally {
+      if (isInitial) setUsersLoading(false);
+    }
+  }, []);
+
   const fetchItems = useCallback(async (isInitial = false) => {
     if (isInitial) setItemsLoading(true);
     try {
@@ -243,116 +240,86 @@ export default function App() {
         .order('created_at', { ascending: false });
 
       if (error) {
-        setAlert(interpretSupabaseError(error, 'Loading live items'));
+        setAlert(interpretSupabaseError(error, 'Loading files'));
         return;
       }
-
       setItems((data ?? []) as AppItem[]);
-      setAlert((prev) => (prev?.kind === 'paused' || prev?.kind === 'network' || prev?.kind === 'table_missing' ? null : prev));
     } catch (err) {
-      setAlert(interpretSupabaseError(err, 'Loading live items'));
+      setAlert(interpretSupabaseError(err, 'Loading files'));
     } finally {
       if (isInitial) setItemsLoading(false);
-    }
-  }, []);
-
-  const fetchAndSyncUsers = useCallback(async () => {
-    try {
-      const { data, error } = await supabase
-        .from('app_users')
-        .select('id, username, avatar_url, theme_preference');
-
-      if (error) {
-        return;
-      }
-
-      const rows = (data ?? []) as AppUser[];
-      setUsers(rows);
-
-      const savedId = activeUserIdRef.current;
-      const existing = rows.find((u) => u.id === savedId);
-      if (existing) {
-        setActiveUser(existing);
-        setTheme(existing.theme_preference === 'dark' ? 'dark' : 'light');
-        persistLocalProfile(existing);
-      } else if (rows.length > 0 && savedId === localStorage.getItem(STORAGE_ACTIVE_USER_ID_KEY)) {
-        // Keep current local profile and ensure it exists in app_users if possible
-        const local = readLocalProfile(readInitialTheme());
-        const { data: inserted, error: insertError } = await supabase
-          .from('app_users')
-          .upsert(
-            {
-              id: local.id,
-              username: local.username,
-              avatar_url: local.avatar_url,
-              theme_preference: local.theme_preference,
-            },
-            { onConflict: 'id' }
-          )
-          .select('id, username, avatar_url, theme_preference')
-          .single();
-
-        if (!insertError && inserted) {
-          const synced = inserted as AppUser;
-          setUsers((prev) => (prev.some((u) => u.id === synced.id) ? prev : [...prev, synced]));
-          setActiveUser(synced);
-          persistLocalProfile(synced);
-        }
-      }
-    } catch {
-      // Handled by primary diagnostics / items fetch alert
     }
   }, []);
 
   const handleRunDiagnostics = useCallback(async () => {
     setCheckingDiagnostics(true);
     try {
-      const result = await runConnectionDiagnostics();
-      setDiagnostics(result);
+      const res = await runConnectionDiagnostics();
+      setDiagnostics(res);
     } finally {
       setCheckingDiagnostics(false);
     }
   }, []);
 
-  // Initial fetch
+  // Load live data & subscribe to Realtime postgres_changes + Presence when authenticated
   useEffect(() => {
+    if (!currentUser) return;
+
+    const uid = currentUser.id;
+    void setUserOnlineStatus(uid, true);
+    void fetchUsers(true);
     void fetchItems(true);
-    void fetchAndSyncUsers();
-  }, [fetchItems, fetchAndSyncUsers]);
 
-  // Browser online/offline awareness
-  useEffect(() => {
-    const handleOnline = () => {
-      setRealtimeStatus('reconnecting');
-      setRealtimeKey((k) => k + 1);
-      void fetchItems(false);
-      void fetchAndSyncUsers();
-    };
-    const handleOffline = () => {
-      setRealtimeStatus('offline');
-    };
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setRealtimeStatus('offline');
-    }
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, [fetchItems, fetchAndSyncUsers]);
+    setRealtimeStatus('connecting');
 
-  // Supabase Realtime postgres_changes subscription
-  useEffect(() => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setRealtimeStatus('offline');
-      return;
-    }
-
-    setRealtimeStatus(hasConnectedOnceRef.current ? 'reconnecting' : 'connecting');
-
-    const channel = supabase
-      .channel(`live-server-sync-${realtimeKey}`)
+    const syncChannel = supabase
+      .channel('pls-workspace-realtime', {
+        config: {
+          presence: { key: uid },
+        },
+      })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'app_users' },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const incoming = payload.new as Partial<AppUser>;
+            if (!incoming?.id || !incoming?.username) return;
+            const safeUser: AppUser = {
+              id: incoming.id,
+              username: incoming.username,
+              avatar_url: incoming.avatar_url ?? null,
+              theme_preference: incoming.theme_preference ?? 'dark',
+              is_online: Boolean(incoming.is_online),
+              created_at: incoming.created_at ?? null,
+            };
+            setUsers((prev) =>
+              prev.some((u) => u.id === safeUser.id)
+                ? prev.map((u) => (u.id === safeUser.id ? safeUser : u))
+                : [safeUser, ...prev]
+            );
+          } else if (payload.eventType === 'UPDATE') {
+            const incoming = payload.new as Partial<AppUser>;
+            if (!incoming?.id || !incoming?.username) return;
+            const safeUser: AppUser = {
+              id: incoming.id,
+              username: incoming.username,
+              avatar_url: incoming.avatar_url ?? null,
+              theme_preference: incoming.theme_preference ?? 'dark',
+              is_online: Boolean(incoming.is_online),
+              created_at: incoming.created_at ?? null,
+            };
+            setUsers((prev) => {
+              if (!prev.some((u) => u.id === safeUser.id)) return [safeUser, ...prev];
+              return prev.map((u) => (u.id === safeUser.id ? safeUser : u));
+            });
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as Partial<AppUser>;
+            if (!oldRow?.id) return;
+            setUsers((prev) => prev.filter((u) => u.id !== oldRow.id));
+          }
+        }
+      )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'app_items' },
@@ -361,8 +328,8 @@ export default function App() {
             const incoming = payload.new as AppItem;
             if (!incoming?.id) return;
             setItems((prev) => {
-              if (prev.some((row) => row.id === incoming.id)) {
-                return prev.map((row) => (row.id === incoming.id ? incoming : row));
+              if (prev.some((r) => r.id === incoming.id)) {
+                return prev.map((r) => (r.id === incoming.id ? incoming : r));
               }
               return [incoming, ...prev].sort(
                 (a, b) =>
@@ -371,81 +338,36 @@ export default function App() {
               );
             });
             triggerFlash(incoming.id);
-            setLastLiveEvent({
-              type: 'INSERT',
-              title: incoming.title,
-              timestamp: new Date().toISOString(),
-            });
           } else if (payload.eventType === 'UPDATE') {
             const updated = payload.new as AppItem;
             if (!updated?.id) return;
             setItems((prev) => {
-              const exists = prev.some((row) => row.id === updated.id);
-              if (!exists) return [updated, ...prev];
-              return prev.map((row) => (row.id === updated.id ? updated : row));
+              if (!prev.some((r) => r.id === updated.id)) return [updated, ...prev];
+              return prev.map((r) => (r.id === updated.id ? updated : r));
             });
             setDetailItem((prev) => (prev?.id === updated.id ? updated : prev));
             triggerFlash(updated.id);
-            setLastLiveEvent({
-              type: 'UPDATE',
-              title: updated.title,
-              timestamp: new Date().toISOString(),
-            });
           } else if (payload.eventType === 'DELETE') {
             const oldRow = payload.old as Partial<AppItem>;
             if (!oldRow?.id) return;
-            setItems((prev) => prev.filter((row) => row.id !== oldRow.id));
+            setItems((prev) => prev.filter((r) => r.id !== oldRow.id));
             setDetailItem((prev) => (prev?.id === oldRow.id ? null : prev));
-            setLastLiveEvent({
-              type: 'DELETE',
-              title: oldRow.title || 'Item removed',
-              timestamp: new Date().toISOString(),
-            });
           }
         }
       )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'app_users' },
-        (payload) => {
-          if (payload.eventType === 'INSERT') {
-            const incoming = payload.new as AppUser;
-            if (!incoming?.id) return;
-            setUsers((prev) => {
-              if (prev.some((u) => u.id === incoming.id)) {
-                return prev.map((u) => (u.id === incoming.id ? incoming : u));
-              }
-              return [...prev, incoming];
-            });
-          } else if (payload.eventType === 'UPDATE') {
-            const updated = payload.new as AppUser;
-            if (!updated?.id) return;
-            setUsers((prev) => {
-              const exists = prev.some((u) => u.id === updated.id);
-              if (!exists) return [...prev, updated];
-              return prev.map((u) => (u.id === updated.id ? updated : u));
-            });
-            if (updated.id === activeUserIdRef.current) {
-              setActiveUser(updated);
-              setTheme(updated.theme_preference === 'dark' ? 'dark' : 'light');
-              persistLocalProfile(updated);
-            }
-          } else if (payload.eventType === 'DELETE') {
-            const oldUser = payload.old as Partial<AppUser>;
-            if (!oldUser?.id) return;
-            setUsers((prev) => prev.filter((u) => u.id !== oldUser.id));
-          }
-        }
-      )
-      .subscribe((status) => {
+      .on('presence', { event: 'sync' }, () => {
+        const state = syncChannel.presenceState();
+        const ids = new Set<string>(Object.keys(state));
+        setPresenceUserIds(ids);
+      })
+      .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
-          const isReconnect = hasConnectedOnceRef.current;
-          hasConnectedOnceRef.current = true;
           setRealtimeStatus('connected');
-          if (isReconnect) {
-            void fetchItems(false);
-            void fetchAndSyncUsers();
-          }
+          await syncChannel.track({
+            user_id: uid,
+            username: currentUser.username,
+            online_at: new Date().toISOString(),
+          });
         } else if (status === 'TIMED_OUT') {
           setRealtimeStatus('reconnecting');
         } else if (status === 'CHANNEL_ERROR') {
@@ -458,48 +380,123 @@ export default function App() {
       });
 
     return () => {
-      void supabase.removeChannel(channel);
+      void supabase.removeChannel(syncChannel);
     };
-  }, [realtimeKey, triggerFlash, fetchItems, fetchAndSyncUsers]);
+  }, [currentUser?.id, currentUser?.username, fetchUsers, fetchItems, triggerFlash]);
 
-  const handleManualRefresh = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      await Promise.all([fetchItems(false), fetchAndSyncUsers()]);
-      addToast('info', 'Synced latest records from Supabase.');
-    } finally {
-      setRefreshing(false);
+  // Exact live online count merging DB is_online=true and active Realtime Presence keys
+  const onlineCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const u of users) {
+      if (u.is_online) ids.add(u.id);
     }
-  }, [fetchItems, fetchAndSyncUsers, addToast]);
+    presenceUserIds.forEach((id) => ids.add(id));
+    if (currentUser?.id) ids.add(currentUser.id);
+    return ids.size;
+  }, [users, presenceUserIds, currentUser?.id]);
 
-  const handleOpenCreateModal = useCallback(() => {
-    setItemModalMode('create');
-    setEditingItem(null);
-    setItemModalOpen(true);
-  }, []);
+  const handleAuthenticated = useCallback(
+    (user: AppUser, isNewRegistration: boolean) => {
+      saveSessionUser(user);
+      setCurrentUser(user);
+      setActiveTab('home');
+      setAlert(null);
+      addToast(
+        'success',
+        isNewRegistration
+          ? `Welcome, ${user.username}! Account registered.`
+          : `Signed in as ${user.username}.`
+      );
+    },
+    [addToast]
+  );
 
-  const handleOpenEditModal = useCallback((item: AppItem) => {
-    setItemModalMode('edit');
-    setEditingItem(item);
-    setItemModalOpen(true);
-  }, []);
+  const handleLogout = useCallback(async () => {
+    setAccountMenuOpen(false);
+    const uid = currentUser?.id;
+    clearSessionUser();
+    setCurrentUser(null);
+    setPresenceUserIds(new Set());
+    setAlert(null);
+    if (uid) {
+      await setUserOnlineStatus(uid, false);
+    }
+  }, [currentUser?.id]);
 
-  const handleItemSubmit = useCallback(
-    async (payload: ItemFormPayload) => {
-      setItemSubmitting(true);
+  // Create item (inline form on Files tab)
+  const handleCreateItem = useCallback(
+    async (payload: ItemFormPayload): Promise<boolean> => {
+      if (!currentUser) return false;
+      setUploadSubmitting(true);
       setUploadStep(null);
-      let uploadedNewUrl: string | null = null;
+      let uploadedUrl: string | null = null;
 
       try {
-        let nextFileUrl: string | null =
-          itemModalMode === 'edit' && editingItem ? editingItem.file_url : null;
-        let nextFileName: string | null =
-          itemModalMode === 'edit' && editingItem ? editingItem.file_name : null;
+        let fileUrl: string | null = null;
+        let fileName: string | null = null;
 
         if (payload.selectedFile) {
           setUploadStep('Uploading file...');
           const uploaded = await uploadFileToBucket(payload.selectedFile, 'items');
-          uploadedNewUrl = uploaded.publicUrl;
+          uploadedUrl = uploaded.publicUrl;
+          fileUrl = uploaded.publicUrl;
+          fileName = uploaded.fileName;
+        }
+
+        setUploadStep('Saving item...');
+        const { data, error } = await supabase
+          .from('app_items')
+          .insert({
+            title: payload.title,
+            description: payload.description || null,
+            file_url: fileUrl,
+            file_name: fileName,
+            created_by: currentUser.username,
+          })
+          .select('id, title, description, file_url, file_name, created_by, created_at')
+          .single();
+
+        if (error) {
+          if (uploadedUrl) await deleteFileFromBucket(uploadedUrl);
+          throw error;
+        }
+
+        if (data) {
+          const created = data as AppItem;
+          setItems((prev) =>
+            prev.some((r) => r.id === created.id) ? prev : [created, ...prev]
+          );
+          triggerFlash(created.id);
+        }
+        addToast('success', 'Uploaded and synced live.');
+        return true;
+      } catch (err) {
+        setAlert(interpretSupabaseError(err, 'Uploading item'));
+        return false;
+      } finally {
+        setUploadSubmitting(false);
+        setUploadStep(null);
+      }
+    },
+    [currentUser, triggerFlash, addToast]
+  );
+
+  // Edit existing item via ItemModal
+  const handleSaveEditItem = useCallback(
+    async (payload: ItemFormPayload) => {
+      if (!editingItem) return;
+      setEditSubmitting(true);
+      setUploadStep(null);
+      let uploadedUrl: string | null = null;
+
+      try {
+        let nextFileUrl = editingItem.file_url;
+        let nextFileName = editingItem.file_name;
+
+        if (payload.selectedFile) {
+          setUploadStep('Uploading file...');
+          const uploaded = await uploadFileToBucket(payload.selectedFile, 'items');
+          uploadedUrl = uploaded.publicUrl;
           nextFileUrl = uploaded.publicUrl;
           nextFileName = uploaded.fileName;
         } else if (payload.removeExistingFile) {
@@ -507,121 +504,74 @@ export default function App() {
           nextFileName = null;
         }
 
-        setUploadStep(itemModalMode === 'create' ? 'Publishing...' : 'Saving...');
+        setUploadStep('Saving...');
+        const oldUrl = editingItem.file_url;
+        const { data, error } = await supabase
+          .from('app_items')
+          .update({
+            title: payload.title,
+            description: payload.description || null,
+            file_url: nextFileUrl,
+            file_name: nextFileName,
+          })
+          .eq('id', editingItem.id)
+          .select('id, title, description, file_url, file_name, created_by, created_at')
+          .single();
 
-        if (itemModalMode === 'create') {
-          const { data, error } = await supabase
-            .from('app_items')
-            .insert({
-              title: payload.title,
-              description: payload.description || null,
-              file_url: nextFileUrl,
-              file_name: nextFileName,
-              created_by: activeUser.username,
-            })
-            .select('id, title, description, file_url, file_name, created_by, created_at')
-            .single();
-
-          if (error) {
-            if (uploadedNewUrl) {
-              await deleteFileFromBucket(uploadedNewUrl);
-            }
-            throw error;
-          }
-
-          if (data) {
-            const created = data as AppItem;
-            setItems((prev) =>
-              prev.some((row) => row.id === created.id) ? prev : [created, ...prev]
-            );
-            triggerFlash(created.id);
-          }
-          setItemModalOpen(false);
-          addToast('success', 'Item published live.');
-        } else if (editingItem) {
-          const oldFileUrl = editingItem.file_url;
-          const { data, error } = await supabase
-            .from('app_items')
-            .update({
-              title: payload.title,
-              description: payload.description || null,
-              file_url: nextFileUrl,
-              file_name: nextFileName,
-            })
-            .eq('id', editingItem.id)
-            .select('id, title, description, file_url, file_name, created_by, created_at')
-            .single();
-
-          if (error) {
-            if (uploadedNewUrl) {
-              await deleteFileFromBucket(uploadedNewUrl);
-            }
-            throw error;
-          }
-
-          // Remove old file from storage if replaced or removed
-          if (oldFileUrl && oldFileUrl !== nextFileUrl) {
-            const cleanup = await deleteFileFromBucket(oldFileUrl);
-            if (cleanup.error) {
-              addToast('error', `Item saved, but old file cleanup failed: ${cleanup.error.message}`);
-            }
-          }
-
-          if (data) {
-            const updated = data as AppItem;
-            setItems((prev) =>
-              prev.map((row) => (row.id === updated.id ? updated : row))
-            );
-            setDetailItem((prev) => (prev?.id === updated.id ? updated : prev));
-            triggerFlash(updated.id);
-          }
-          setItemModalOpen(false);
-          addToast('success', 'Changes saved.');
+        if (error) {
+          if (uploadedUrl) await deleteFileFromBucket(uploadedUrl);
+          throw error;
         }
+
+        if (oldUrl && oldUrl !== nextFileUrl) {
+          await deleteFileFromBucket(oldUrl);
+        }
+
+        if (data) {
+          const updated = data as AppItem;
+          setItems((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          setDetailItem((prev) => (prev?.id === updated.id ? updated : prev));
+          triggerFlash(updated.id);
+        }
+
+        setEditModalOpen(false);
+        setEditingItem(null);
+        addToast('success', 'Item updated.');
       } catch (err) {
-        setAlert(
-          interpretSupabaseError(
-            err,
-            itemModalMode === 'create' ? 'Publishing item' : 'Updating item'
-          )
-        );
+        setAlert(interpretSupabaseError(err, 'Updating item'));
       } finally {
-        setItemSubmitting(false);
+        setEditSubmitting(false);
         setUploadStep(null);
       }
     },
-    [itemModalMode, editingItem, activeUser.username, triggerFlash, addToast]
+    [editingItem, triggerFlash, addToast]
   );
 
+  // Delete item + corresponding file in `app-files`
   const handleConfirmDelete = useCallback(
     async (item: AppItem) => {
       setDeletingBusy(true);
       try {
-        const { error: dbError } = await supabase
-          .from('app_items')
-          .delete()
-          .eq('id', item.id);
+        const { error } = await supabase.from('app_items').delete().eq('id', item.id);
+        if (error) throw error;
 
-        if (dbError) {
-          throw dbError;
-        }
-
-        setItems((prev) => prev.filter((row) => row.id !== item.id));
+        setItems((prev) => prev.filter((r) => r.id !== item.id));
         setDetailItem((prev) => (prev?.id === item.id ? null : prev));
 
         if (item.file_url) {
-          const storageResult = await deleteFileFromBucket(item.file_url);
-          if (storageResult.error) {
+          const storageRes = await deleteFileFromBucket(item.file_url);
+          if (storageRes.error) {
             addToast(
               'error',
-              `Item deleted, but storage file could not be removed: ${storageResult.error.message}`
+              `Item deleted, but file cleanup failed: ${storageRes.error.message}`
             );
           } else {
-            addToast('success', 'Item and attached file deleted.');
+            addToast('success', 'Item and linked file deleted.');
           }
         } else {
           addToast('success', 'Item deleted.');
         }
+
         setDeletingTarget(null);
       } catch (err) {
         setAlert(interpretSupabaseError(err, 'Deleting item'));
@@ -632,122 +582,16 @@ export default function App() {
     [addToast]
   );
 
-  const handleSaveProfile = useCallback(
-    async (updates: {
-      username: string;
-      avatar_url: string | null;
-      theme_preference: ThemePreference;
-    }) => {
-      const nextUser: AppUser = {
-        id: activeUser.id,
-        username: updates.username,
-        avatar_url: updates.avatar_url,
-        theme_preference: updates.theme_preference,
-      };
+  if (!currentUser) {
+    return (
+      <>
+        <AuthScreen onAuthenticated={handleAuthenticated} />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
 
-      setActiveUser(nextUser);
-      setTheme(nextUser.theme_preference);
-      persistLocalProfile(nextUser);
-
-      try {
-        const { data, error } = await supabase
-          .from('app_users')
-          .upsert(nextUser, { onConflict: 'id' })
-          .select('id, username, avatar_url, theme_preference')
-          .single();
-
-        if (error) {
-          throw error;
-        }
-
-        const synced = (data ?? nextUser) as AppUser;
-        setActiveUser(synced);
-        setUsers((prev) => {
-          const exists = prev.some((u) => u.id === synced.id);
-          if (!exists) return [...prev, synced];
-          return prev.map((u) => (u.id === synced.id ? synced : u));
-        });
-        persistLocalProfile(synced);
-        addToast('success', 'Profile synced with Supabase.');
-      } catch (err) {
-        setAlert(interpretSupabaseError(err, 'Saving user profile'));
-      }
-    },
-    [activeUser.id, addToast]
-  );
-
-  const handleQuickToggleTheme = useCallback(async () => {
-    const nextTheme: ThemePreference = theme === 'dark' ? 'light' : 'dark';
-    setTheme(nextTheme);
-    const updated: AppUser = { ...activeUser, theme_preference: nextTheme };
-    setActiveUser(updated);
-    persistLocalProfile(updated);
-
-    try {
-      await supabase
-        .from('app_users')
-        .upsert(updated, { onConflict: 'id' });
-      setUsers((prev) =>
-        prev.some((u) => u.id === updated.id)
-          ? prev.map((u) => (u.id === updated.id ? updated : u))
-          : [...prev, updated]
-      );
-    } catch {
-      // Theme still applies locally even if Supabase is temporarily unreachable
-    }
-  }, [theme, activeUser]);
-
-  const handleSwitchUser = useCallback(
-    (user: AppUser) => {
-      setActiveUser(user);
-      setTheme(user.theme_preference === 'dark' ? 'dark' : 'light');
-      persistLocalProfile(user);
-      addToast('info', `Switched active profile to ${user.username}.`);
-    },
-    [addToast]
-  );
-
-  const handleCreateUser = useCallback(
-    async (username: string) => {
-      const newUser: AppUser = {
-        id: generateUuid(),
-        username,
-        avatar_url: null,
-        theme_preference: theme,
-      };
-      try {
-        const { data, error } = await supabase
-          .from('app_users')
-          .insert(newUser)
-          .select('id, username, avatar_url, theme_preference')
-          .single();
-
-        if (error) {
-          throw error;
-        }
-        const created = (data ?? newUser) as AppUser;
-        setUsers((prev) =>
-          prev.some((u) => u.id === created.id) ? prev : [...prev, created]
-        );
-        setActiveUser(created);
-        persistLocalProfile(created);
-        addToast('success', `Created profile "${created.username}".`);
-      } catch (err) {
-        setAlert(interpretSupabaseError(err, 'Creating profile'));
-      }
-    },
-    [theme, addToast]
-  );
-
-  const openSettingsWithSql = useCallback(() => {
-    setExpandSql(true);
-    setActiveView('settings');
-    void handleRunDiagnostics();
-  }, [handleRunDiagnostics]);
-
-  const currentNav = NAV_ITEMS.find((n) => n.id === activeView) || NAV_ITEMS[0];
-
-  const activeAuthorForDetail = detailItem
+  const authorForDetail = detailItem
     ? users.find(
         (u) =>
           detailItem.created_by &&
@@ -755,302 +599,211 @@ export default function App() {
       ) ?? null
     : null;
 
-  const sidebarContent = (
-    <div className="flex flex-col h-full">
-      <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
-        <button
-          type="button"
-          onClick={() => {
-            setActiveView('feed');
-            setMobileMenuOpen(false);
-          }}
-          className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
-        >
-          <span className="w-7 h-7 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white flex items-center justify-center shrink-0">
-            <Radio className="w-4 h-4" aria-hidden="true" />
-          </span>
-          <span className="font-display text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            Project Live Server
-          </span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setMobileMenuOpen(false)}
-          aria-label="Close navigation"
-          className="lg:hidden p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-        >
-          <X className="w-4 h-4" />
-        </button>
-      </div>
+  return (
+    <div className="min-h-screen flex flex-col bg-[#090c10] text-slate-100">
+      {/* Persistent Top Header Bar */}
+      <header className="sticky top-0 z-30 h-16 bg-[#0d121a]/95 backdrop-blur-md border-b border-slate-800/90">
+        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
+          {/* Top Left: Logged-in User Avatar + Name */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className="flex items-center gap-3 min-w-0 text-left group"
+          >
+            <Avatar name={currentUser.username} src={currentUser.avatar_url} size="sm" />
+            <span className="font-display text-sm sm:text-base font-semibold text-slate-100 group-hover:text-emerald-400 transition-colors truncate">
+              {currentUser.username}
+            </span>
+          </button>
 
-      <nav aria-label="Workspace views" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map((nav) => {
-          const Icon = nav.icon;
-          const isActive = activeView === nav.id;
-          return (
+          {/* Top Right: Live Online Badge + Account Dropdown */}
+          <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
             <button
-              key={nav.id}
               type="button"
-              onClick={() => {
-                setActiveView(nav.id);
-                setMobileMenuOpen(false);
-                if (nav.id === 'settings' && !diagnostics) {
-                  void handleRunDiagnostics();
-                }
-              }}
-              className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-                isActive
-                  ? 'bg-slate-900 text-white dark:bg-slate-800 dark:text-slate-100'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
+              onClick={() => setActiveTab('home')}
+              title="View online team members"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-xs font-medium text-emerald-400 hover:bg-emerald-500/15 transition-colors whitespace-nowrap shrink-0 tabular-nums"
             >
-              <span className="inline-flex items-center gap-2.5">
-                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>{nav.label}</span>
+              <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60 animate-ping" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
               </span>
-              {nav.id === 'feed' && !itemsLoading && (
-                <span
-                  className={`text-[11px] font-mono tabular-nums ${
-                    isActive
-                      ? 'text-slate-300 dark:text-slate-300'
-                      : 'text-slate-400 dark:text-slate-500'
-                  }`}
-                >
-                  {items.length}
-                </span>
-              )}
-              {nav.id === 'files' && !itemsLoading && (
-                <span
-                  className={`text-[11px] font-mono tabular-nums ${
-                    isActive
-                      ? 'text-slate-300 dark:text-slate-300'
-                      : 'text-slate-400 dark:text-slate-500'
-                  }`}
-                >
-                  {items.filter((i) => Boolean(i.file_url)).length}
-                </span>
-              )}
+              <span>{onlineCount} Online</span>
             </button>
-          );
-        })}
+
+            <div className="relative" ref={accountMenuRef}>
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={accountMenuOpen}
+                aria-label="Account menu"
+                onClick={() => setAccountMenuOpen((prev) => !prev)}
+                className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/80 transition-colors shrink-0"
+              >
+                <UserCircle2 className="w-5 h-5" aria-hidden="true" />
+              </button>
+
+              {accountMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-48 rounded-xl border border-slate-800 bg-[#11161f] shadow-2xl shadow-black/50 py-1.5 z-50 animate-fade-in"
+                >
+                  <div className="px-3.5 py-2 border-b border-slate-800/80 mb-1">
+                    <p className="text-xs font-semibold text-slate-100 truncate">
+                      {currentUser.username}
+                    </p>
+                    <p className="text-[11px] text-emerald-400 mt-0.5">Active now</p>
+                  </div>
+
+                  <button
+                    role="menuitem"
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setActiveTab('setting');
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800/80 transition-colors"
+                  >
+                    <Settings className="w-4 h-4 text-slate-400" aria-hidden="true" />
+                    Settings
+                  </button>
+
+                  <button
+                    role="menuitem"
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-red-400 hover:bg-red-950/40 transition-colors"
+                  >
+                    <LogOut className="w-4 h-4" aria-hidden="true" />
+                    Log Out
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* Horizontal Scrollable 5-Tab Navigation Bar */}
+      <nav
+        aria-label="Primary sections"
+        className="sticky top-16 z-20 bg-[#0d121a]/90 backdrop-blur-md border-b border-slate-800/90"
+      >
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 overflow-x-auto no-scrollbar">
+          <div className="flex items-center gap-1 sm:gap-2 whitespace-nowrap min-w-max">
+            {NAV_TABS.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative inline-flex items-center gap-2 px-4 py-3.5 text-sm font-medium whitespace-nowrap shrink-0 transition-colors border-b-2 ${
+                    isActive
+                      ? 'border-emerald-500 text-white'
+                      : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                  }`}
+                >
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${isActive ? 'text-emerald-400' : 'text-slate-500'}`}
+                    aria-hidden="true"
+                  />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </nav>
 
-      <div className="p-3 border-t border-slate-200 dark:border-slate-800 shrink-0 space-y-2">
-        <div className="flex items-center justify-between gap-2 px-2 py-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveView('settings');
-              setMobileMenuOpen(false);
-              if (!diagnostics) void handleRunDiagnostics();
+      {/* Main Content Area */}
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+        {alert && (
+          <AlertBanner
+            alert={alert}
+            onDismiss={() => setAlert(null)}
+            onRetry={() => {
+              setAlert(null);
+              void fetchUsers(false);
+              void fetchItems(false);
             }}
-            className="flex items-center gap-2.5 min-w-0 text-left group"
-          >
-            <Avatar name={activeUser.username} src={activeUser.avatar_url} size="sm" />
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate group-hover:text-emerald-700 dark:group-hover:text-emerald-400 transition-colors">
-                {activeUser.username}
-              </p>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {theme === 'dark' ? 'Dark mode' : 'Light mode'}
-              </p>
-            </div>
-          </button>
+            onOpenSettings={() => setActiveTab('setting')}
+          />
+        )}
 
-          <button
-            type="button"
-            onClick={() => void handleQuickToggleTheme()}
-            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="p-2 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
+        {activeTab === 'home' && (
+          <HomeUsersView
+            users={users}
+            onlineUserIds={presenceUserIds}
+            currentUserId={currentUser.id}
+            loading={usersLoading}
+          />
+        )}
 
-  return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-[#0b0f17] text-slate-900 dark:text-slate-100">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 sticky top-0 h-screen">
-        {sidebarContent}
-      </aside>
+        {activeTab === 'files' && (
+          <FilesHubView
+            items={items}
+            users={users}
+            loading={itemsLoading}
+            flashedIds={flashedIds}
+            activeUsername={currentUser.username}
+            submitting={uploadSubmitting}
+            uploadStep={uploadStep}
+            onCreateItem={handleCreateItem}
+            onSelectItem={(item) => setDetailItem(item)}
+            onEditItem={(item) => {
+              setEditingItem(item);
+              setEditModalOpen(true);
+            }}
+            onDeleteItem={(item) => setDeletingTarget(item)}
+          />
+        )}
 
-      {/* Mobile Sidebar Drawer */}
-      {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 z-40 lg:hidden flex bg-slate-950/50 backdrop-blur-[2px]"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setMobileMenuOpen(false);
-          }}
-        >
-          <aside className="w-72 max-w-[85vw] h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shadow-xl">
-            {sidebarContent}
-          </aside>
-        </div>
-      )}
+        {activeTab === 'chat' && <PlaceholderView type="chat" />}
 
-      {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="Open navigation menu"
-              className="lg:hidden p-2 -ml-2 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="min-w-0">
-              <h1 className="font-display text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100 truncate">
-                {currentNav.title}
-              </h1>
-            </div>
-          </div>
+        {activeTab === 'project' && <PlaceholderView type="project" />}
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <div className="hidden sm:block">
-              <ConnectionBadge
-                status={realtimeStatus}
-                onClick={() => {
-                  setActiveView('settings');
-                  void handleRunDiagnostics();
-                }}
-              />
-            </div>
-            <div className="sm:hidden">
-              <ConnectionBadge
-                status={realtimeStatus}
-                compact
-                onClick={() => {
-                  setActiveView('settings');
-                  void handleRunDiagnostics();
-                }}
-              />
-            </div>
+        {activeTab === 'setting' && (
+          <SettingsModulesView
+            diagnostics={diagnostics}
+            checkingDiagnostics={checkingDiagnostics}
+            realtimeStatus={realtimeStatus}
+            onRunDiagnostics={handleRunDiagnostics}
+          />
+        )}
+      </main>
 
-            <button
-              type="button"
-              onClick={() => void handleManualRefresh()}
-              disabled={refreshing}
-              aria-label="Sync now"
-              title="Refresh data from Supabase"
-              className="p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-            </button>
-
-            <button
-              type="button"
-              onClick={handleOpenCreateModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" aria-hidden="true" />
-              <span>New Item</span>
-            </button>
-          </div>
-        </header>
-
-        <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
-          {alert && (
-            <AlertBanner
-              alert={alert}
-              onDismiss={() => setAlert(null)}
-              onRetry={() => {
-                setAlert(null);
-                setRealtimeKey((k) => k + 1);
-                void fetchItems(false);
-                void fetchAndSyncUsers();
-              }}
-              onOpenSettings={openSettingsWithSql}
-            />
-          )}
-
-          {activeView === 'feed' && (
-            <LiveFeedView
-              items={items}
-              users={users}
-              loading={itemsLoading}
-              flashedIds={flashedIds}
-              lastLiveEvent={lastLiveEvent}
-              onNewItem={handleOpenCreateModal}
-              onSelectItem={(item) => setDetailItem(item)}
-              onEditItem={handleOpenEditModal}
-              onDeleteItem={(item) => setDeletingTarget(item)}
-            />
-          )}
-
-          {activeView === 'files' && (
-            <FilesView
-              items={items}
-              onUploadClick={handleOpenCreateModal}
-              onSelectItem={(item) => setDetailItem(item)}
-              onDeleteItem={(item) => setDeletingTarget(item)}
-            />
-          )}
-
-          {activeView === 'team' && (
-            <TeamView
-              users={users}
-              items={items}
-              activeUser={activeUser}
-              onSwitchUser={handleSwitchUser}
-              onCreateUser={handleCreateUser}
-              onOpenProfileSettings={() => {
-                setActiveView('settings');
-                if (!diagnostics) void handleRunDiagnostics();
-              }}
-            />
-          )}
-
-          {activeView === 'settings' && (
-            <SettingsView
-              activeUser={activeUser}
-              realtimeStatus={realtimeStatus}
-              diagnostics={diagnostics}
-              checkingDiagnostics={checkingDiagnostics}
-              onSaveProfile={handleSaveProfile}
-              onThemeChangeInstant={(nextTheme) => setTheme(nextTheme)}
-              onRunDiagnostics={handleRunDiagnostics}
-              onReconnectRealtime={() => {
-                setRealtimeKey((k) => k + 1);
-                addToast('info', 'Reconnecting to Supabase Realtime...');
-              }}
-              onAvatarUploadError={(err) =>
-                setAlert(interpretSupabaseError(err, 'Uploading avatar'))
-              }
-              expandSqlInitially={expandSql}
-            />
-          )}
-        </main>
-      </div>
-
-      {/* Modals */}
+      {/* Edit Modal for Files Tab */}
       <ItemModal
-        open={itemModalOpen}
-        mode={itemModalMode}
+        open={editModalOpen}
+        mode="edit"
         initialItem={editingItem}
-        submitting={itemSubmitting}
+        submitting={editSubmitting}
         uploadStep={uploadStep}
-        activeUsername={activeUser.username}
-        onClose={() => !itemSubmitting && setItemModalOpen(false)}
-        onSubmit={handleItemSubmit}
+        activeUsername={currentUser.username}
+        onClose={() => {
+          if (!editSubmitting) {
+            setEditModalOpen(false);
+            setEditingItem(null);
+          }
+        }}
+        onSubmit={handleSaveEditItem}
       />
 
+      {/* Item / File Preview Modal */}
       <ItemDetailModal
         item={detailItem}
-        author={activeAuthorForDetail}
+        author={authorForDetail}
         onClose={() => setDetailItem(null)}
-        onEdit={handleOpenEditModal}
+        onEdit={(item) => {
+          setEditingItem(item);
+          setEditModalOpen(true);
+        }}
         onDelete={(item) => setDeletingTarget(item)}
       />
 
+      {/* Delete Confirmation Modal */}
       <DeleteConfirmModal
         item={deletingTarget}
         deleting={deletingBusy}

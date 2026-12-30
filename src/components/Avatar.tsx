@@ -2,6 +2,36 @@ import { useState, useEffect } from 'react';
 import { isSafeHttpUrl } from '../lib/supabase';
 import { getInitials } from '../lib/utils';
 
+export const AVATAR_COLOR_PRESETS = [
+  { id: 'preset:emerald', label: 'Emerald', bgClass: 'bg-emerald-600 text-white' },
+  { id: 'preset:sky', label: 'Sky', bgClass: 'bg-sky-600 text-white' },
+  { id: 'preset:violet', label: 'Violet', bgClass: 'bg-violet-600 text-white' },
+  { id: 'preset:amber', label: 'Amber', bgClass: 'bg-amber-600 text-white' },
+  { id: 'preset:rose', label: 'Rose', bgClass: 'bg-rose-600 text-white' },
+  { id: 'preset:slate', label: 'Slate', bgClass: 'bg-slate-600 text-white' },
+] as const;
+
+const PRESET_CLASS_MAP = new Map<string, string>(
+  AVATAR_COLOR_PRESETS.map((p) => [p.id, p.bgClass])
+);
+
+const DEFAULT_TONES = [
+  'bg-emerald-600 text-white',
+  'bg-sky-600 text-white',
+  'bg-violet-600 text-white',
+  'bg-teal-600 text-white',
+  'bg-cyan-700 text-white',
+  'bg-slate-600 text-white',
+];
+
+function getToneForName(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  return DEFAULT_TONES[Math.abs(hash) % DEFAULT_TONES.length];
+}
+
 interface AvatarProps {
   name: string | null | undefined;
   src?: string | null;
@@ -17,23 +47,6 @@ const SIZE_CLASSES: Record<NonNullable<AvatarProps['size']>, string> = {
   xl: 'w-16 h-16 text-lg',
 };
 
-const TONES = [
-  'bg-emerald-600 text-white dark:bg-emerald-500/20 dark:text-emerald-300',
-  'bg-slate-700 text-white dark:bg-slate-700 dark:text-slate-100',
-  'bg-teal-600 text-white dark:bg-teal-500/20 dark:text-teal-300',
-  'bg-cyan-700 text-white dark:bg-cyan-500/20 dark:text-cyan-300',
-  'bg-sky-700 text-white dark:bg-sky-500/20 dark:text-sky-300',
-  'bg-stone-600 text-white dark:bg-stone-600 dark:text-stone-100',
-];
-
-function getToneForName(name: string): string {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) {
-    hash = (hash * 31 + name.charCodeAt(i)) | 0;
-  }
-  return TONES[Math.abs(hash) % TONES.length];
-}
-
 export function Avatar({ name, src, size = 'sm', className = '' }: AvatarProps) {
   const [hasError, setHasError] = useState(false);
 
@@ -42,7 +55,8 @@ export function Avatar({ name, src, size = 'sm', className = '' }: AvatarProps) 
   }, [src]);
 
   const validSrc = isSafeHttpUrl(src) && !hasError ? src : null;
-  const label = name?.trim() || 'Guest';
+  const presetClass = src ? PRESET_CLASS_MAP.get(src) : undefined;
+  const label = name?.trim() || 'User';
 
   if (validSrc) {
     return (
@@ -51,7 +65,7 @@ export function Avatar({ name, src, size = 'sm', className = '' }: AvatarProps) 
         alt={`${label} avatar`}
         referrerPolicy="no-referrer"
         onError={() => setHasError(true)}
-        className={`${SIZE_CLASSES[size]} rounded-full object-cover shrink-0 bg-slate-200 dark:bg-slate-800 ring-1 ring-black/5 dark:ring-white/10 ${className}`}
+        className={`${SIZE_CLASSES[size]} rounded-full object-cover shrink-0 bg-slate-800 ring-1 ring-white/10 ${className}`}
       />
     );
   }
@@ -59,7 +73,7 @@ export function Avatar({ name, src, size = 'sm', className = '' }: AvatarProps) 
   return (
     <div
       aria-label={label}
-      className={`${SIZE_CLASSES[size]} ${getToneForName(label)} rounded-full shrink-0 flex items-center justify-center font-semibold select-none ring-1 ring-black/5 dark:ring-white/10 ${className}`}
+      className={`${SIZE_CLASSES[size]} ${presetClass || getToneForName(label)} rounded-full shrink-0 flex items-center justify-center font-semibold select-none ring-1 ring-white/10 ${className}`}
     >
       {getInitials(label)}
     </div>

@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import type { AppAlert, ConnectionDiagnostics } from '../types';
+import type { AppAlert, AppUser, ConnectionDiagnostics, DiagnosticCheck } from '../types';
 
 export const STORAGE_BUCKET = 'app-files';
 export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -75,10 +75,6 @@ export function sanitizeFileName(originalName: string): string {
   return safeExt ? `${finalBase}.${safeExt}` : finalBase;
 }
 
-/**
- * Extracts the bucket-relative object path from a Supabase Storage public URL.
- * Returns null if the URL does not point to the configured `app-files` bucket.
- */
 export function extractStoragePathFromUrl(fileUrl: string | null | undefined): string | null {
   if (!fileUrl || !isSafeHttpUrl(fileUrl)) return null;
 
@@ -159,6 +155,107 @@ export async function deleteFileFromBucket(fileUrl: string | null | undefined): 
   return { deleted: true, error: null };
 }
 
+/* ---------------- Custom Name + Password Auth (public.app_users) ---------------- */
+
+export async function registerUserAccount(params: {
+  username: string;
+  password: string;
+  avatarUrl: string | null;
+}): Promise<AppUser> {
+  const cleanName = params.username.trim();
+  if (!cleanName) {
+    throw new Error('Please enter a name.');
+  }
+  if (params.password.length === 0) {
+    throw new Error('Please enter a password.');
+  }
+
+  const { data: existing, error: checkError } = await supabase
+    .from('app_users')
+    .select('id')
+    .ilike('username', cleanName)
+    .limit(1);
+
+  if (checkError) {
+    throw checkError;
+  }
+
+  if (existing && existing.length > 0) {
+    throw new Error(`The name "${cleanName}" is already registered. Try logging in instead.`);
+  }
+
+  const payload = {
+    username: cleanName,
+    password: params.password,
+    avatar_url: params.avatarUrl,
+    theme_preference: 'dark' as const,
+    is_online: true,
+    created_at: new Date().toISOString(),
+  };
+
+  const { data, error } = await supabase
+    .from('app_users')
+    .insert(payload)
+    .select('id, username, avatar_url, theme_preference, is_online, created_at')
+    .single();
+
+  if (error) {
+    throw error;
+  }
+
+  return data as AppUser;
+}
+
+export async function loginUserAccount(username: string, password: string): Promise<AppUser> {
+  const cleanName = username.trim();
+  if (!cleanName || password.length === 0) {
+    throw new Error('Please enter both your name and password.');
+  }
+
+  const { data, error } = await supabase
+    .from('app_users')
+    .select('id, username, avatar_url, theme_preference, is_online, created_at')
+    .eq('username', cleanName)
+    .eq('password', password)
+    .limit(1);
+
+  if (error) {
+    throw error;
+  }
+
+  const matched = data?.[0] as AppUser | undefined;
+  if (!matched) {
+    throw new Error('Invalid name or password. Check your spelling or register a new account.');
+  }
+
+  const { data: updated, error: updateError } = await supabase
+    .from('app_users')
+    .update({ is_online: true })
+    .eq('id', matched.id)
+    .select('id, username, avatar_url, theme_preference, is_online, created_at')
+    .single();
+
+  if (updateError) {
+    return { ...matched, is_online: true };
+  }
+
+  return (updated ?? { ...matched, is_online: true }) as AppUser;
+}
+
+export async function setUserOnlineStatus(userId: string, isOnline: boolean): Promise<void> {
+  if (!userId) return;
+  try {
+    await supabase
+      .from('app_users')
+      .update({ is_online: isOnline })
+      .eq('id', userId);
+  } catch {
+    // Best-effort status sync
+  }
+}
+
+/* ---------------- Error Interpretation ---------------- */
+
 interface SupabaseErrorLike {
   message?: string;
   code?: string;
@@ -168,10 +265,7 @@ interface SupabaseErrorLike {
   statusCode?: string | number;
 }
 
-export function interpretSupabaseError(
-  err: unknown,
-  context: string
-): AppAlert {
+export function interpretSupabaseError(err: unknown, context: string): AppAlert {
   const e = (err ?? {}) as SupabaseErrorLike;
   const message =
     typeof err === 'string'
@@ -193,7 +287,6 @@ export function interpretSupabaseError(
 
   if (
     lower.includes('paused') ||
-    lower.includes('project is paused') ||
     lower.includes('service unavailable') ||
     lower.includes('database is shutting down') ||
     code === '503' ||
@@ -204,9 +297,9 @@ export function interpretSupabaseError(
     return {
       id,
       kind: 'paused',
-      title: 'Supabase Project Appears Paused or Unavailable',
+      title: 'Supabase Project Appears Paused',
       message: `${context}: ${message}`,
-      hint: 'Open your Supabase Dashboard and restore/resume the project if it has gone inactive, then click Retry.',
+      hint: 'Open your Supabase Dashboard and restore/resume the project, then retry.',
     };
   }
 
@@ -214,15 +307,28 @@ export function interpretSupabaseError(
     lower.includes('failed to fetch') ||
     lower.includes('networkerror') ||
     lower.includes('err_name_not_resolved') ||
-    lower.includes('load failed') ||
-    lower.includes('fetch failed')
+    lower.includes('load failed')
   ) {
     return {
       id,
       kind: 'paused',
       title: 'Cannot Reach Supabase Server',
       message: `${context}: Could not connect to ${SUPABASE_URL}.`,
-      hint: 'Your Supabase project may be paused, or your network connection may be interrupted. Restore the project in Supabase Dashboard or check your connection.',
+      hint: 'Check your network connection or verify the Supabase project is active.',
+    };
+  }
+
+  if (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    lower.includes('column') && (lower.includes('does not exist') || lower.includes('schema cache'))
+  ) {
+    return {
+      id,
+      kind: 'table_missing',
+      title: 'Database Column Missing',
+      message: `${context}: ${message}`,
+      hint: 'Run the updated SQL migration to add password, is_online, and created_at columns to public.app_users.',
     };
   }
 
@@ -237,20 +343,17 @@ export function interpretSupabaseError(
       kind: 'table_missing',
       title: 'Database Table Missing',
       message: `${context}: ${message}`,
-      hint: 'Open Settings → Setup SQL Reference to create public.app_items and public.app_users.',
+      hint: 'Open the SQL setup snippet to create public.app_users and public.app_items.',
     };
   }
 
-  if (
-    lower.includes('bucket not found') ||
-    (lower.includes('bucket') && lower.includes('not found'))
-  ) {
+  if (lower.includes('bucket not found')) {
     return {
       id,
       kind: 'bucket_missing',
       title: `Storage Bucket "${STORAGE_BUCKET}" Not Found`,
       message: `${context}: ${message}`,
-      hint: `Create a public storage bucket named "${STORAGE_BUCKET}" in Supabase Storage with public read/write policies.`,
+      hint: `Create a public storage bucket named "${STORAGE_BUCKET}" in Supabase Storage.`,
     };
   }
 
@@ -258,25 +361,14 @@ export function interpretSupabaseError(
     code === '42501' ||
     code === '403' ||
     lower.includes('row-level security') ||
-    lower.includes('permission denied') ||
-    lower.includes('violates row-level security')
+    lower.includes('permission denied')
   ) {
     return {
       id,
       kind: 'rls',
       title: 'Permission Denied by Row-Level Security',
       message: `${context}: ${message}`,
-      hint: 'Ensure RLS policies on app_items, app_users, and the app-files storage bucket allow public/anon operations for this workspace.',
-    };
-  }
-
-  if (lower.includes('realtime') || lower.includes('channel')) {
-    return {
-      id,
-      kind: 'realtime',
-      title: 'Realtime Sync Issue',
-      message: `${context}: ${message}`,
-      hint: 'Confirm Realtime is enabled for public.app_items and public.app_users in Supabase Database → Replication.',
+      hint: 'Ensure RLS policies allow public/anon read & write on app_users, app_items, and app-files.',
     };
   }
 
@@ -289,83 +381,102 @@ export function interpretSupabaseError(
   };
 }
 
-export async function runConnectionDiagnostics(): Promise<ConnectionDiagnostics> {
-  const result: ConnectionDiagnostics = {
-    itemsTable: 'unknown',
-    usersTable: 'unknown',
-    storageBucket: 'unknown',
-    itemsCount: null,
-    usersCount: null,
-    lastCheckedAt: new Date().toISOString(),
-    errorDetail: null,
-  };
+/* ---------------- Connection Diagnostics with Latency Ping ---------------- */
 
+async function measureQuery(
+  fn: () => Promise<{ error: { code?: string; message: string } | null; count?: number | null }>
+): Promise<DiagnosticCheck> {
+  const start = performance.now();
   try {
-    const itemsRes = await supabase
-      .from('app_items')
-      .select('id', { count: 'exact', head: true });
-    if (itemsRes.error) {
-      const code = String(itemsRes.error.code || '');
-      const msg = itemsRes.error.message.toLowerCase();
-      if (code === '42P01' || code === 'PGRST205' || msg.includes('does not exist') || msg.includes('could not find the table')) {
-        result.itemsTable = 'missing';
-      } else {
-        result.itemsTable = 'error';
-      }
-      result.errorDetail = itemsRes.error.message;
-    } else {
-      result.itemsTable = 'ok';
-      result.itemsCount = itemsRes.count ?? 0;
+    const res = await fn();
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    if (res.error) {
+      const code = String(res.error.code || '');
+      const lower = res.error.message.toLowerCase();
+      const missing =
+        code === '42P01' ||
+        code === 'PGRST205' ||
+        code === '42703' ||
+        code === 'PGRST204' ||
+        lower.includes('does not exist') ||
+        lower.includes('not found') ||
+        lower.includes('schema cache');
+      return {
+        status: missing ? 'missing' : 'error',
+        latencyMs,
+        detail: res.error.message,
+        count: null,
+      };
     }
+    return {
+      status: 'ok',
+      latencyMs,
+      detail: null,
+      count: res.count ?? null,
+    };
   } catch (err) {
-    result.itemsTable = 'error';
-    result.errorDetail = err instanceof Error ? err.message : String(err);
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    return {
+      status: 'error',
+      latencyMs,
+      detail: err instanceof Error ? err.message : String(err),
+      count: null,
+    };
   }
-
-  try {
-    const usersRes = await supabase
-      .from('app_users')
-      .select('id', { count: 'exact', head: true });
-    if (usersRes.error) {
-      const code = String(usersRes.error.code || '');
-      const msg = usersRes.error.message.toLowerCase();
-      if (code === '42P01' || code === 'PGRST205' || msg.includes('does not exist') || msg.includes('could not find the table')) {
-        result.usersTable = 'missing';
-      } else {
-        result.usersTable = 'error';
-      }
-      if (!result.errorDetail) result.errorDetail = usersRes.error.message;
-    } else {
-      result.usersTable = 'ok';
-      result.usersCount = usersRes.count ?? 0;
-    }
-  } catch (err) {
-    result.usersTable = 'error';
-    if (!result.errorDetail) {
-      result.errorDetail = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  try {
-    const storageRes = await supabase.storage.from(STORAGE_BUCKET).list('', { limit: 1 });
-    if (storageRes.error) {
-      const msg = storageRes.error.message.toLowerCase();
-      result.storageBucket = msg.includes('not found') ? 'missing' : 'error';
-      if (!result.errorDetail) result.errorDetail = storageRes.error.message;
-    } else {
-      result.storageBucket = 'ok';
-    }
-  } catch (err) {
-    result.storageBucket = 'error';
-    if (!result.errorDetail) {
-      result.errorDetail = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  return result;
 }
 
-export const SUPABASE_SETUP_SQL = `-- Run this in your Supabase SQL Editor if tables or policies are not yet configured.
+export async function runConnectionDiagnostics(): Promise<ConnectionDiagnostics> {
+  const totalStart = performance.now();
+
+  const [usersTable, itemsTable, storageBucket] = await Promise.all([
+    measureQuery(async () => {
+      const r = await supabase
+        .from('app_users')
+        .select('id, username, avatar_url, theme_preference, is_online, created_at', {
+          count: 'exact',
+          head: true,
+        });
+      return { error: r.error, count: r.count };
+    }),
+    measureQuery(async () => {
+      const r = await supabase
+        .from('app_items')
+        .select('id', { count: 'exact', head: true });
+      return { error: r.error, count: r.count };
+    }),
+    measureQuery(async () => {
+      const r = await supabase.storage.from(STORAGE_BUCKET).list('', { limit: 10 });
+      return { error: r.error, count: r.data ? r.data.length : null };
+    }),
+  ]);
+
+  const overallPingMs = Math.max(1, Math.round(performance.now() - totalStart));
+
+  return {
+    usersTable,
+    itemsTable,
+    storageBucket,
+    overallPingMs,
+    lastCheckedAt: new Date().toISOString(),
+  };
+}
+
+export const SUPABASE_SETUP_SQL = `-- Run in Supabase SQL Editor to create or upgrade tables for Project Live Server.
+
+create table if not exists public.app_users (
+  id uuid primary key default gen_random_uuid(),
+  username text not null,
+  password text,
+  avatar_url text,
+  theme_preference text not null default 'dark',
+  is_online boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+-- Safe migrations if app_users already exists:
+alter table public.app_users add column if not exists password text;
+alter table public.app_users add column if not exists is_online boolean not null default false;
+alter table public.app_users add column if not exists created_at timestamptz not null default now();
 
 create table if not exists public.app_items (
   id uuid primary key default gen_random_uuid(),
@@ -377,29 +488,23 @@ create table if not exists public.app_items (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.app_users (
-  id uuid primary key default gen_random_uuid(),
-  username text not null,
-  avatar_url text,
-  theme_preference text not null default 'light' check (theme_preference in ('light', 'dark'))
-);
-
 -- Enable Realtime replication
-alter publication supabase_realtime add table public.app_items;
 alter publication supabase_realtime add table public.app_users;
+alter publication supabase_realtime add table public.app_items;
 
--- Open RLS policies (adjust to auth.uid() when adding Supabase Auth)
-alter table public.app_items enable row level security;
+-- Open RLS policies (adjust to Supabase Auth in production)
 alter table public.app_users enable row level security;
+alter table public.app_items enable row level security;
+
+create policy "Allow public read app_users" on public.app_users for select using (true);
+create policy "Allow public insert app_users" on public.app_users for insert with check (true);
+create policy "Allow public update app_users" on public.app_users for update using (true);
+create policy "Allow public delete app_users" on public.app_users for delete using (true);
 
 create policy "Allow public read app_items" on public.app_items for select using (true);
 create policy "Allow public insert app_items" on public.app_items for insert with check (true);
 create policy "Allow public update app_items" on public.app_items for update using (true);
 create policy "Allow public delete app_items" on public.app_items for delete using (true);
-
-create policy "Allow public read app_users" on public.app_users for select using (true);
-create policy "Allow public insert app_users" on public.app_users for insert with check (true);
-create policy "Allow public update app_users" on public.app_users for update using (true);
 
 -- Storage bucket 'app-files' (create as Public in Storage UI, then add policies)
 create policy "Allow public read app-files" on storage.objects for select using (bucket_id = 'app-files');

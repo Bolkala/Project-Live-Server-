@@ -15,6 +15,8 @@ export interface AppUser {
   username: string;
   avatar_url: string | null;
   theme_preference: ThemePreference;
+  is_online?: boolean;
+  created_at?: string | null;
 }
 
 export type RealtimeStatus =
@@ -24,7 +26,7 @@ export type RealtimeStatus =
   | 'offline'
   | 'error';
 
-export type WorkspaceView = 'feed' | 'files' | 'team' | 'settings';
+export type WorkspaceView = 'home' | 'files' | 'chat' | 'project' | 'setting';
 
 export type FileCategory = 'all' | 'image' | 'document' | 'media' | 'other';
 
@@ -47,14 +49,19 @@ export interface AppAlert {
   hint?: string;
 }
 
+export interface DiagnosticCheck {
+  status: 'unknown' | 'ok' | 'missing' | 'error';
+  latencyMs: number | null;
+  detail: string | null;
+  count?: number | null;
+}
+
 export interface ConnectionDiagnostics {
-  itemsTable: 'unknown' | 'ok' | 'missing' | 'error';
-  usersTable: 'unknown' | 'ok' | 'missing' | 'error';
-  storageBucket: 'unknown' | 'ok' | 'missing' | 'error';
-  itemsCount: number | null;
-  usersCount: number | null;
+  usersTable: DiagnosticCheck;
+  itemsTable: DiagnosticCheck;
+  storageBucket: DiagnosticCheck;
+  overallPingMs: number | null;
   lastCheckedAt: string | null;
-  errorDetail: string | null;
 }
 
 export interface ToastMessage {
