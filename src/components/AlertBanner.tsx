@@ -1,15 +1,34 @@
-import { AlertTriangle, RefreshCw, Settings, X } from 'lucide-react';
+import { AlertTriangle, Info, RefreshCw, X } from 'lucide-react';
 import type { AppAlert } from '../types';
 
 interface AlertBannerProps {
   alert: AppAlert;
   onDismiss: () => void;
   onRetry?: () => void;
-  onOpenSettings?: () => void;
 }
 
-export function AlertBanner({ alert, onDismiss, onRetry, onOpenSettings }: AlertBannerProps) {
-  const isSetupIssue = alert.kind === 'table_missing' || alert.kind === 'bucket_missing' || alert.kind === 'rls';
+export function AlertBanner({ alert, onDismiss, onRetry }: AlertBannerProps) {
+  if (alert.kind === 'not_configured') {
+    return (
+      <div
+        role="status"
+        className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg border border-slate-700/80 bg-[#11161f] text-slate-300 text-xs animate-fade-in"
+      >
+        <span className="inline-flex items-center gap-2 min-w-0">
+          <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+          <span className="truncate">{alert.message}</span>
+        </span>
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="Dismiss notice"
+          className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition-colors shrink-0"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -27,28 +46,16 @@ export function AlertBanner({ alert, onDismiss, onRetry, onOpenSettings }: Alert
             {alert.hint}
           </p>
         )}
-        {(onRetry || (isSetupIssue && onOpenSettings)) && (
+        {onRetry && (
           <div className="flex flex-wrap items-center gap-2 mt-3">
-            {onRetry && (
-              <button
-                type="button"
-                onClick={onRetry}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-white dark:bg-slate-900 text-red-800 dark:text-red-200 border border-red-200 dark:border-red-800 hover:bg-red-100/60 dark:hover:bg-red-900/40 transition-colors whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                Retry Sync
-              </button>
-            )}
-            {isSetupIssue && onOpenSettings && (
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-red-700 hover:bg-red-800 text-white transition-colors whitespace-nowrap shrink-0"
-              >
-                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
-                Open Setup SQL
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onRetry}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-white dark:bg-slate-900 text-red-800 dark:text-red-200 border border-red-200 dark:border-red-800 hover:bg-red-100/60 dark:hover:bg-red-900/40 transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              Retry Sync
+            </button>
           </div>
         )}
       </div>

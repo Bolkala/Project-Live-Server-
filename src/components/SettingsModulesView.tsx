@@ -1,15 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import {
   Database,
-  HardDrive,
   RefreshCw,
   Loader2,
   CheckCircle2,
   XCircle,
-  Copy,
-  Check,
-  ChevronDown,
-  ChevronUp,
   Archive,
   Bell,
 } from 'lucide-react';
@@ -21,7 +16,6 @@ import type {
   SyncStatus,
   SystemSettings,
 } from '../types';
-import { SUPABASE_SETUP_SQL } from '../lib/sqlReference';
 import { formatExactTimestamp } from '../lib/utils';
 import { AdminControlSection } from './AdminControlSection';
 
@@ -99,22 +93,9 @@ export function SettingsModulesView({
   onAlert,
   onToast,
 }: SettingsModulesViewProps) {
-  const [sqlOpen, setSqlOpen] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
-
   useEffect(() => {
     void onRunDiagnostics();
   }, [onRunDiagnostics]);
-
-  const handleCopySql = async () => {
-    try {
-      await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
-      setCopiedSql(true);
-      setTimeout(() => setCopiedSql(false), 1800);
-    } catch {
-      // Clipboard API may be unavailable
-    }
-  };
 
   const allOk =
     diagnostics &&
@@ -261,51 +242,6 @@ export function SettingsModulesView({
             )}
             {checkingDiagnostics ? 'Checking...' : 'Re-run Diagnostics'}
           </button>
-        </div>
-
-        {/* Collapsible SQL reference */}
-        <div className="border-t border-slate-800">
-          <button
-            type="button"
-            onClick={() => setSqlOpen((prev) => !prev)}
-            className="w-full flex items-center justify-between px-6 py-3 text-xs font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800/30 transition-colors"
-          >
-            <span className="inline-flex items-center gap-2">
-              <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
-              Database SQL Setup & Migration Reference
-            </span>
-            {sqlOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-          </button>
-
-          {sqlOpen && (
-            <div className="px-6 pb-5 space-y-3 animate-fade-in">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-slate-400">
-                  Run in your Supabase SQL Editor if any check reports Missing or Error.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleCopySql()}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
-                >
-                  {copiedSql ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      Copy SQL
-                    </>
-                  )}
-                </button>
-              </div>
-              <pre className="p-4 rounded-lg bg-[#090c10] border border-slate-800 text-xs font-mono text-slate-300 overflow-x-auto leading-relaxed">
-                <code>{SUPABASE_SETUP_SQL}</code>
-              </pre>
-            </div>
-          )}
         </div>
       </section>
 

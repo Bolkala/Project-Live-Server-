@@ -651,7 +651,6 @@ export default function App() {
               setAlert(null);
               void runSync(false);
             }}
-            onOpenSettings={() => setActiveTab('setting')}
           />
         )}
 

@@ -1,4 +1,3 @@
-import { createClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
 
 const STORAGE_BUCKET = 'app-files';
@@ -6,7 +5,7 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 const SESSION_COOKIE_NAME = 'pls_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
-// Ephemeral fallback secret per cold start when SESSION_SECRET env var is unset
+// Ephemeral fallback secret per process when SESSION_SECRET env var is unset
 const EPHEMERAL_SECRET = crypto.randomBytes(32);
 
 function getSessionSecret() {
@@ -17,34 +16,192 @@ function getSessionSecret() {
   return EPHEMERAL_SECRET;
 }
 
-function normalizeSupabaseUrl(rawUrl) {
-  return String(rawUrl || '')
-    .trim()
+function getSupabaseConfig() {
+  const rawUrl = (process.env.SUPABASE_URL || '').trim();
+  const baseUrl = rawUrl
     .replace(/\/+$/, '')
     .replace(/\/rest\/v1$/i, '')
     .replace(/\/+$/, '');
-}
+  const apiKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
 
-function getSupabaseClient() {
-  const rawUrl = process.env.SUPABASE_URL || '';
-  const rawKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '';
-  const url = normalizeSupabaseUrl(rawUrl);
-  const key = String(rawKey).trim();
-
-  if (!url || !key) {
+  if (!baseUrl || !apiKey) {
     return null;
   }
-
-  return createClient(url, key, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-  });
+  return { baseUrl, apiKey };
 }
 
-/* ---------------- Security Helpers ---------------- */
+/* ---------------- Native Fetch REST & Storage Helpers ---------------- */
+
+async function extractErrorMessage(res) {
+  const fallback = `Supabase request failed (${res.status} ${res.statusText || ''})`.trim();
+  const text = await res.text().catch(() => '');
+  if (!text) return fallback;
+  try {
+    const parsed = JSON.parse(text);
+    const parts = [parsed.message, parsed.error, parsed.details, parsed.hint].filter(
+      (v) => typeof v === 'string' && v.trim().length > 0
+    );
+    return parts.length > 0 ? parts.join(' — ') : fallback;
+  } catch {
+    return text.slice(0, 300) || fallback;
+  }
+}
+
+async function sbRest(cfg, pathAndQuery, options = {}) {
+  const url = `${cfg.baseUrl}/rest/v1/${pathAndQuery.replace(/^\/+/, '')}`;
+  const headers = {
+    apikey: cfg.apiKey,
+    Authorization: `Bearer ${cfg.apiKey}`,
+    Accept: 'application/json',
+    ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...(options.headers || {}),
+  };
+
+  const start = performance.now();
+  const res = await fetch(url, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const latencyMs = Math.max(1, Math.round(performance.now() - start));
+
+  if (!res.ok) {
+    const message = await extractErrorMessage(res);
+    return { ok: false, status: res.status, data: null, error: message, count: null, latencyMs };
+  }
+
+  let count = null;
+  const contentRange = res.headers.get('content-range');
+  if (contentRange && contentRange.includes('/')) {
+    const totalStr = contentRange.split('/')[1];
+    const parsedCount = Number(totalStr);
+    if (Number.isFinite(parsedCount)) count = parsedCount;
+  }
+
+  if (res.status === 204 || options.headOnly) {
+    return { ok: true, status: res.status, data: null, error: null, count, latencyMs };
+  }
+
+  const text = await res.text().catch(() => '');
+  if (!text) {
+    return { ok: true, status: res.status, data: null, error: null, count, latencyMs };
+  }
+  try {
+    return { ok: true, status: res.status, data: JSON.parse(text), error: null, count, latencyMs };
+  } catch {
+    return { ok: true, status: res.status, data: null, error: null, count, latencyMs };
+  }
+}
+
+async function sbStorageUpload(cfg, storagePath, buffer, contentType) {
+  const encodedPath = storagePath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const url = `${cfg.baseUrl}/storage/v1/object/${STORAGE_BUCKET}/${encodedPath}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      apikey: cfg.apiKey,
+      Authorization: `Bearer ${cfg.apiKey}`,
+      'Content-Type': contentType || 'application/octet-stream',
+      'Cache-Control': '3600',
+      'x-upsert': 'false',
+    },
+    body: buffer,
+  });
+
+  if (!res.ok) {
+    const message = await extractErrorMessage(res);
+    return { ok: false, error: message };
+  }
+  return { ok: true, error: null };
+}
+
+async function sbStorageDownload(cfg, storagePath) {
+  const encodedPath = storagePath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const url = `${cfg.baseUrl}/storage/v1/object/${STORAGE_BUCKET}/${encodedPath}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      apikey: cfg.apiKey,
+      Authorization: `Bearer ${cfg.apiKey}`,
+    },
+  });
+
+  if (!res.ok) {
+    const message = await extractErrorMessage(res);
+    return { ok: false, status: res.status, buffer: null, contentType: null, error: message };
+  }
+  const arrayBuf = await res.arrayBuffer();
+  return {
+    ok: true,
+    status: res.status,
+    buffer: Buffer.from(arrayBuf),
+    contentType: res.headers.get('content-type') || 'application/octet-stream',
+    error: null,
+  };
+}
+
+async function sbStorageRemove(cfg, paths) {
+  const cleanPaths = paths
+    .map((p) => sanitizeStoragePath(p))
+    .filter(Boolean);
+  if (cleanPaths.length === 0) return { ok: true, error: null };
+
+  const url = `${cfg.baseUrl}/storage/v1/object/${STORAGE_BUCKET}`;
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: {
+      apikey: cfg.apiKey,
+      Authorization: `Bearer ${cfg.apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ prefixes: cleanPaths }),
+  });
+
+  if (!res.ok) {
+    const message = await extractErrorMessage(res);
+    return { ok: false, error: message };
+  }
+  return { ok: true, error: null };
+}
+
+async function sbStorageList(cfg, prefix = '', limit = 5) {
+  const url = `${cfg.baseUrl}/storage/v1/object/list/${STORAGE_BUCKET}`;
+  const start = performance.now();
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      apikey: cfg.apiKey,
+      Authorization: `Bearer ${cfg.apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      prefix,
+      limit,
+      offset: 0,
+      sortBy: { column: 'name', order: 'asc' },
+    }),
+  });
+  const latencyMs = Math.max(1, Math.round(performance.now() - start));
+
+  if (!res.ok) {
+    const message = await extractErrorMessage(res);
+    return { ok: false, status: res.status, data: null, error: message, latencyMs };
+  }
+  const data = await res.json().catch(() => []);
+  return { ok: true, status: res.status, data: Array.isArray(data) ? data : [], error: null, latencyMs };
+}
+
+/* ---------------- Security & Input Helpers ---------------- */
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -67,7 +224,7 @@ function verifyPassword(password, storedValue) {
       return false;
     }
   }
-  // Safe constant-time check for pre-existing legacy rows before upgrade
+  // Constant-time comparison for legacy plaintext entries prior to upgrade
   const a = Buffer.from(String(password), 'utf8');
   const b = Buffer.from(storedValue, 'utf8');
   if (a.length !== b.length) return false;
@@ -76,11 +233,11 @@ function verifyPassword(password, storedValue) {
 
 function signSessionToken(payload) {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const signature = crypto
+  const sig = crypto
     .createHmac('sha256', getSessionSecret())
     .update(encoded)
     .digest('base64url');
-  return `${encoded}.${signature}`;
+  return `${encoded}.${sig}`;
 }
 
 function verifySessionToken(token) {
@@ -160,12 +317,7 @@ function buildSessionCookie(token, headers) {
 
 function buildClearSessionCookie(headers) {
   const secure = isHttpsRequest(headers);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-  ];
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
   if (secure) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
@@ -188,15 +340,13 @@ function verifyCsrfForMutation(event) {
   const method = String(event.httpMethod || 'GET').toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
 
-  const requestedWith = getHeader(event.headers, 'x-requested-with');
-  if (requestedWith === 'XMLHttpRequest') return true;
+  if (getHeader(event.headers, 'x-requested-with') === 'XMLHttpRequest') return true;
 
   const origin = getHeader(event.headers, 'origin');
   const host = getHeader(event.headers, 'x-forwarded-host') || getHeader(event.headers, 'host');
   if (origin && host) {
     try {
-      const originHost = new URL(origin).host;
-      if (originHost === host) return true;
+      return new URL(origin).host === host;
     } catch {
       return false;
     }
@@ -240,7 +390,7 @@ function sanitizeStoragePath(rawPath) {
   return cleaned;
 }
 
-function extractStoragePathFromAppUrl(fileUrl) {
+function extractStoragePathFromUrl(fileUrl) {
   if (!fileUrl || typeof fileUrl !== 'string') return null;
   const marker = '/api/files/';
   const idx = fileUrl.indexOf(marker);
@@ -248,7 +398,6 @@ function extractStoragePathFromAppUrl(fileUrl) {
     const rest = fileUrl.slice(idx + marker.length).split('?')[0].split('#')[0];
     return sanitizeStoragePath(rest);
   }
-  // Support legacy direct Supabase public URLs without ever exposing them to client
   const legacyMarker = `/storage/v1/object/public/${STORAGE_BUCKET}/`;
   const legIdx = fileUrl.indexOf(legacyMarker);
   if (legIdx !== -1) {
@@ -258,56 +407,24 @@ function extractStoragePathFromAppUrl(fileUrl) {
   return null;
 }
 
-function toSafeUser(row) {
-  return {
-    id: row.id,
-    username: row.username,
-    avatar_url: row.avatar_url ?? null,
-    theme_preference: row.theme_preference === 'light' ? 'light' : 'dark',
-    is_online: Boolean(row.is_online),
-    is_admin: Boolean(row.is_admin),
-    is_blocked: Boolean(row.is_blocked),
-    created_at: row.created_at ?? null,
-  };
-}
-
-function normalizeProxyItemUrl(item) {
-  if (!item) return item;
-  const storagePath = extractStoragePathFromAppUrl(item.file_url);
-  if (storagePath && !String(item.file_url || '').startsWith('/api/files/')) {
-    return {
-      ...item,
-      file_url: `/api/files/${storagePath}`,
-    };
-  }
-  return item;
-}
-
-function normalizeProxyUserAvatar(user) {
-  const safe = toSafeUser(user);
-  if (safe.avatar_url && safe.avatar_url.includes(`/storage/v1/object/public/${STORAGE_BUCKET}/`)) {
-    const storagePath = extractStoragePathFromAppUrl(safe.avatar_url);
-    if (storagePath) {
-      safe.avatar_url = `/api/files/${storagePath}`;
-    }
-  }
-  return safe;
-}
-
 function sanitizeAvatarInput(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith('preset:')) {
-    const preset = trimmed.slice(7);
-    if (['emerald', 'sky', 'violet', 'amber', 'rose', 'slate'].includes(preset)) {
-      return trimmed;
-    }
-    return null;
+
+  if (/^color:#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^preset:(emerald|sky|violet|amber|rose|slate)$/.test(trimmed)) {
+    return trimmed;
   }
   if (trimmed.startsWith('/api/files/')) {
-    const path = sanitizeStoragePath(trimmed.slice('/api/files/'.length));
-    return path ? `/api/files/${path}` : null;
+    const p = sanitizeStoragePath(trimmed.slice('/api/files/'.length));
+    return p ? `/api/files/${p}` : null;
+  }
+  // Safe base64 raster image data URL only (blocks SVG/HTML XSS)
+  if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+    return trimmed.length <= 2 * 1024 * 1024 ? trimmed : null;
   }
   try {
     const parsed = new URL(trimmed);
@@ -318,6 +435,33 @@ function sanitizeAvatarInput(rawUrl) {
     return null;
   }
   return null;
+}
+
+function toSafeUser(row) {
+  let avatarUrl = row.avatar_url ?? null;
+  if (avatarUrl && avatarUrl.includes(`/storage/v1/object/public/${STORAGE_BUCKET}/`)) {
+    const storagePath = extractStoragePathFromUrl(avatarUrl);
+    if (storagePath) avatarUrl = `/api/files/${storagePath}`;
+  }
+  return {
+    id: row.id,
+    username: row.username,
+    avatar_url: avatarUrl,
+    theme_preference: row.theme_preference === 'light' ? 'light' : 'dark',
+    is_online: Boolean(row.is_online),
+    is_admin: Boolean(row.is_admin),
+    is_blocked: Boolean(row.is_blocked),
+    created_at: row.created_at ?? null,
+  };
+}
+
+function toSafeItem(item) {
+  if (!item) return item;
+  const storagePath = extractStoragePathFromUrl(item.file_url);
+  if (storagePath && !String(item.file_url || '').startsWith('/api/files/')) {
+    return { ...item, file_url: `/api/files/${storagePath}` };
+  }
+  return item;
 }
 
 function jsonResponse(statusCode, body, extraHeaders = {}) {
@@ -354,69 +498,51 @@ function normalizeRoutePath(event) {
   return path;
 }
 
-async function fetchSystemSettings(supabase) {
-  const { data, error } = await supabase
-    .from('system_settings')
-    .select('id, allow_login, allow_register')
-    .eq('id', 1)
-    .maybeSingle();
+function eqFilter(value) {
+  return `eq.${encodeURIComponent(String(value))}`;
+}
 
-  if (error) {
-    // Graceful default if table hasn't been created yet
+function ilikeFilter(value) {
+  return `ilike.${encodeURIComponent(String(value))}`;
+}
+
+async function fetchSystemSettings(cfg) {
+  const res = await sbRest(cfg, 'system_settings?select=id,allow_login,allow_register&id=eq.1');
+  if (!res.ok) {
     return {
       id: 1,
       allow_login: true,
       allow_register: true,
-      tableMissing: true,
-      error: error.message,
+      error: res.error,
     };
   }
-
-  if (!data) {
-    return {
-      id: 1,
-      allow_login: true,
-      allow_register: true,
-      tableMissing: false,
-      error: null,
-    };
-  }
-
+  const row = Array.isArray(res.data) ? res.data[0] : null;
   return {
     id: 1,
-    allow_login: data.allow_login !== false,
-    allow_register: data.allow_register !== false,
-    tableMissing: false,
+    allow_login: row ? row.allow_login !== false : true,
+    allow_register: row ? row.allow_register !== false : true,
     error: null,
   };
 }
 
-async function resolveSessionUser(supabase, event) {
+async function resolveSessionUser(cfg, event) {
   const token = extractToken(event.headers);
   const payload = verifySessionToken(token);
   if (!payload) {
     return { user: null, status: 401, code: 'UNAUTHENTICATED', error: 'Please sign in to continue.' };
   }
 
-  const { data, error } = await supabase
-    .from('app_users')
-    .select('id, username, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-    .eq('id', payload.uid)
-    .maybeSingle();
-
-  if (error) {
-    return { user: null, status: 500, code: 'DB_ERROR', error: 'Unable to verify your account.' };
+  const res = await sbRest(
+    cfg,
+    `app_users?select=id,username,avatar_url,theme_preference,is_online,is_admin,is_blocked,created_at&id=${eqFilter(payload.uid)}`
+  );
+  if (!res.ok) {
+    return { user: null, status: 500, code: 'DB_ERROR', error: res.error };
   }
-
+  const data = Array.isArray(res.data) ? res.data[0] : null;
   if (!data) {
-    return {
-      user: null,
-      status: 401,
-      code: 'USER_REMOVED',
-      error: 'Your account is no longer registered.',
-    };
+    return { user: null, status: 401, code: 'USER_REMOVED', error: 'Your account is no longer registered.' };
   }
-
   if (data.is_blocked) {
     return {
       user: null,
@@ -425,7 +551,6 @@ async function resolveSessionUser(supabase, event) {
       error: 'Your account has been blocked by the Admin',
     };
   }
-
   return { user: data, status: 200, code: null, error: null };
 }
 
@@ -438,19 +563,17 @@ export async function handler(event) {
   if (method === 'OPTIONS') {
     return {
       statusCode: 204,
-      headers: {
-        'Allow': 'GET, POST, PATCH, DELETE, OPTIONS',
-      },
+      headers: { Allow: 'GET, POST, PATCH, DELETE, OPTIONS' },
       body: '',
     };
   }
 
-  const supabase = getSupabaseClient();
-  if (!supabase) {
+  const cfg = getSupabaseConfig();
+  if (!cfg) {
     return jsonResponse(503, {
       code: 'NOT_CONFIGURED',
       error:
-        'Backend database is not configured. Set SUPABASE_URL and SUPABASE_ANON_KEY in your environment variables.',
+        'Backend environment variables SUPABASE_URL and SUPABASE_ANON_KEY are not configured.',
     });
   }
 
@@ -461,14 +584,15 @@ export async function handler(event) {
   try {
     /* ---------- GET /api/bootstrap ---------- */
     if (method === 'GET' && route === '/bootstrap') {
-      const [settings, usersCountRes] = await Promise.all([
-        fetchSystemSettings(supabase),
-        supabase.from('app_users').select('id', { count: 'exact', head: true }),
+      const [settings, usersRes] = await Promise.all([
+        fetchSystemSettings(cfg),
+        sbRest(cfg, 'app_users?select=id&limit=1', {
+          headers: { Prefer: 'count=exact' },
+          headOnly: true,
+        }),
       ]);
 
-      const hasUsers =
-        usersCountRes.error ? false : (usersCountRes.count ?? 0) > 0;
-
+      const hasUsers = usersRes.ok ? (usersRes.count ?? 0) > 0 : false;
       return jsonResponse(200, {
         configured: true,
         hasUsers,
@@ -477,7 +601,7 @@ export async function handler(event) {
           allow_login: settings.allow_login,
           allow_register: settings.allow_register,
         },
-        schemaHint: usersCountRes.error ? usersCountRes.error.message : null,
+        schemaHint: usersRes.ok ? null : usersRes.error,
       });
     }
 
@@ -485,72 +609,50 @@ export async function handler(event) {
     if (method === 'GET' && route === '/diagnostics') {
       const overallStart = performance.now();
 
-      async function ping(fn) {
-        const start = performance.now();
-        try {
-          const res = await fn();
-          const latencyMs = Math.max(1, Math.round(performance.now() - start));
-          if (res.error) {
-            const msg = String(res.error.message || 'Error');
-            const code = String(res.error.code || '');
-            const lower = msg.toLowerCase();
-            const missing =
-              code === '42P01' ||
-              code === 'PGRST205' ||
-              code === '42703' ||
-              code === 'PGRST204' ||
-              lower.includes('does not exist') ||
-              lower.includes('not found') ||
-              lower.includes('schema cache');
-            return {
-              status: missing ? 'missing' : 'error',
-              latencyMs,
-              detail: msg,
-              count: null,
-            };
-          }
-          return {
-            status: 'ok',
-            latencyMs,
-            detail: null,
-            count: res.count ?? null,
-          };
-        } catch (err) {
-          return {
-            status: 'error',
-            latencyMs: Math.max(1, Math.round(performance.now() - start)),
-            detail: err instanceof Error ? err.message : String(err),
-            count: null,
-          };
-        }
-      }
-
-      const [usersTable, itemsTable, settingsTable, storageBucket] = await Promise.all([
-        ping(() =>
-          supabase
-            .from('app_users')
-            .select('id, username, password, is_admin, is_blocked, is_online, created_at', {
-              count: 'exact',
-              head: true,
-            })
-        ),
-        ping(() => supabase.from('app_items').select('id', { count: 'exact', head: true })),
-        ping(() =>
-          supabase
-            .from('system_settings')
-            .select('id, allow_login, allow_register', { count: 'exact', head: true })
-        ),
-        ping(async () => {
-          const r = await supabase.storage.from(STORAGE_BUCKET).list('', { limit: 5 });
-          return { error: r.error, count: r.data ? r.data.length : null };
+      const [usersRes, itemsRes, settingsRes, storageRes] = await Promise.all([
+        sbRest(cfg, 'app_users?select=id,username,is_admin,is_blocked,is_online&limit=1', {
+          headers: { Prefer: 'count=exact' },
+          headOnly: true,
         }),
+        sbRest(cfg, 'app_items?select=id&limit=1', {
+          headers: { Prefer: 'count=exact' },
+          headOnly: true,
+        }),
+        sbRest(cfg, 'system_settings?select=id,allow_login,allow_register&limit=1', {
+          headers: { Prefer: 'count=exact' },
+          headOnly: true,
+        }),
+        sbStorageList(cfg, '', 5),
       ]);
 
+      function mapCheck(res, isStorage = false) {
+        if (res.ok) {
+          return {
+            status: 'ok',
+            latencyMs: res.latencyMs,
+            detail: null,
+            count: isStorage ? (Array.isArray(res.data) ? res.data.length : null) : res.count,
+          };
+        }
+        const lower = String(res.error || '').toLowerCase();
+        const isMissing =
+          res.status === 404 ||
+          lower.includes('does not exist') ||
+          lower.includes('not found') ||
+          lower.includes('schema cache');
+        return {
+          status: isMissing ? 'missing' : 'error',
+          latencyMs: res.latencyMs,
+          detail: res.error,
+          count: null,
+        };
+      }
+
       return jsonResponse(200, {
-        usersTable,
-        itemsTable,
-        settingsTable,
-        storageBucket,
+        usersTable: mapCheck(usersRes),
+        itemsTable: mapCheck(itemsRes),
+        settingsTable: mapCheck(settingsRes),
+        storageBucket: mapCheck(storageRes, true),
         overallPingMs: Math.max(1, Math.round(performance.now() - overallStart)),
         lastCheckedAt: new Date().toISOString(),
       });
@@ -567,23 +669,22 @@ export async function handler(event) {
       if (rawPassword.length === 0) return jsonResponse(400, { error: 'Please enter a password.' });
 
       const [settings, countRes, existingRes] = await Promise.all([
-        fetchSystemSettings(supabase),
-        supabase.from('app_users').select('id', { count: 'exact', head: true }),
-        supabase.from('app_users').select('id').ilike('username', cleanName).limit(1),
+        fetchSystemSettings(cfg),
+        sbRest(cfg, 'app_users?select=id&limit=1', {
+          headers: { Prefer: 'count=exact' },
+          headOnly: true,
+        }),
+        sbRest(cfg, `app_users?select=id&username=${ilikeFilter(cleanName)}&limit=1`),
       ]);
 
-      if (countRes.error) {
-        return jsonResponse(500, {
-          code: 'TABLE_MISSING',
-          error: countRes.error.message,
-        });
+      if (!countRes.ok) {
+        return jsonResponse(500, { error: countRes.error });
       }
-      if (existingRes.error) {
-        return jsonResponse(500, { error: existingRes.error.message });
+      if (!existingRes.ok) {
+        return jsonResponse(500, { error: existingRes.error });
       }
 
       const isFirstUser = (countRes.count ?? 0) === 0;
-
       if (!isFirstUser && !settings.allow_register) {
         return jsonResponse(403, {
           code: 'REGISTER_CLOSED',
@@ -591,32 +692,35 @@ export async function handler(event) {
         });
       }
 
-      if (existingRes.data && existingRes.data.length > 0) {
+      if (Array.isArray(existingRes.data) && existingRes.data.length > 0) {
         return jsonResponse(409, {
           error: `The name "${cleanName}" is already registered.`,
         });
       }
 
-      const passwordHash = hashPassword(rawPassword);
-      const avatarUrl = sanitizeAvatarInput(body.avatar_url);
+      // Insert strictly valid columns per schema spec
+      const insertPayload = {
+        username: cleanName,
+        password: hashPassword(rawPassword),
+        avatar_url: sanitizeAvatarInput(body.avatar_url),
+        theme_preference: 'dark',
+        is_online: true,
+        is_admin: isFirstUser,
+      };
 
-      const { data: created, error: insertError } = await supabase
-        .from('app_users')
-        .insert({
-          username: cleanName,
-          password: passwordHash,
-          avatar_url: avatarUrl,
-          theme_preference: 'dark',
-          is_online: true,
-          is_admin: isFirstUser,
-          is_blocked: false,
-          created_at: new Date().toISOString(),
-        })
-        .select('id, username, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-        .single();
+      const insertRes = await sbRest(cfg, 'app_users', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: insertPayload,
+      });
 
-      if (insertError) {
-        return jsonResponse(500, { error: insertError.message });
+      if (!insertRes.ok) {
+        return jsonResponse(500, { error: insertRes.error });
+      }
+
+      const created = Array.isArray(insertRes.data) ? insertRes.data[0] : insertRes.data;
+      if (!created?.id) {
+        return jsonResponse(500, { error: 'User was created but no record was returned.' });
       }
 
       const token = signSessionToken({
@@ -626,7 +730,7 @@ export async function handler(event) {
 
       return jsonResponse(
         201,
-        { user: normalizeProxyUserAvatar(created), token },
+        { user: toSafeUser(created), token },
         { 'Set-Cookie': buildSessionCookie(token, event.headers) }
       );
     }
@@ -642,20 +746,20 @@ export async function handler(event) {
         return jsonResponse(400, { error: 'Please enter both your name and password.' });
       }
 
-      const [{ data: rows, error }, settings] = await Promise.all([
-        supabase
-          .from('app_users')
-          .select('id, username, password, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-          .eq('username', cleanName)
-          .limit(5),
-        fetchSystemSettings(supabase),
+      const [rowsRes, settings] = await Promise.all([
+        sbRest(
+          cfg,
+          `app_users?select=id,username,password,avatar_url,theme_preference,is_online,is_admin,is_blocked,created_at&username=${eqFilter(cleanName)}&limit=5`
+        ),
+        fetchSystemSettings(cfg),
       ]);
 
-      if (error) {
-        return jsonResponse(500, { error: error.message });
+      if (!rowsRes.ok) {
+        return jsonResponse(500, { error: rowsRes.error });
       }
 
-      const matched = (rows || []).find((row) => verifyPassword(rawPassword, row.password));
+      const rows = Array.isArray(rowsRes.data) ? rowsRes.data : [];
+      const matched = rows.find((row) => verifyPassword(rawPassword, row.password));
       if (!matched) {
         return jsonResponse(401, { error: 'Invalid name or password.' });
       }
@@ -675,19 +779,22 @@ export async function handler(event) {
       }
 
       const updateFields = { is_online: true };
-      // Seamlessly upgrade any legacy plain-text password hash on first login
       if (typeof matched.password === 'string' && !matched.password.startsWith('scrypt$')) {
         updateFields.password = hashPassword(rawPassword);
       }
 
-      const { data: updated } = await supabase
-        .from('app_users')
-        .update(updateFields)
-        .eq('id', matched.id)
-        .select('id, username, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-        .single();
+      const updateRes = await sbRest(cfg, `app_users?id=${eqFilter(matched.id)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: updateFields,
+      });
 
-      const safeUser = normalizeProxyUserAvatar(updated || { ...matched, is_online: true });
+      const updatedRow =
+        updateRes.ok && Array.isArray(updateRes.data) && updateRes.data[0]
+          ? updateRes.data[0]
+          : { ...matched, is_online: true };
+
+      const safeUser = toSafeUser(updatedRow);
       const token = signSessionToken({
         uid: safeUser.id,
         exp: Date.now() + SESSION_TTL_SECONDS * 1000,
@@ -705,7 +812,10 @@ export async function handler(event) {
       const token = extractToken(event.headers);
       const payload = verifySessionToken(token);
       if (payload?.uid) {
-        await supabase.from('app_users').update({ is_online: false }).eq('id', payload.uid);
+        await sbRest(cfg, `app_users?id=${eqFilter(payload.uid)}`, {
+          method: 'PATCH',
+          body: { is_online: false },
+        });
       }
       return jsonResponse(
         200,
@@ -714,26 +824,30 @@ export async function handler(event) {
       );
     }
 
-    /* ---------- POST /api/upload (allows avatar upload on Register or authenticated item uploads) ---------- */
+    /* ---------- POST /api/upload ---------- */
     if (method === 'POST' && route === '/upload') {
       const body = parseBody(event);
       if (!body) return jsonResponse(400, { error: 'Invalid JSON upload body.' });
 
       const folder = body.folder === 'avatars' ? 'avatars' : 'items';
-      // Require authentication for item uploads (avatars allowed during registration when open)
       if (folder !== 'avatars') {
-        const auth = await resolveSessionUser(supabase, event);
+        const auth = await resolveSessionUser(cfg, event);
         if (!auth.user) {
-          return jsonResponse(auth.status, { code: auth.code, error: auth.error }, {
-            'Set-Cookie': buildClearSessionCookie(event.headers),
-          });
+          return jsonResponse(
+            auth.status,
+            { code: auth.code, error: auth.error },
+            { 'Set-Cookie': buildClearSessionCookie(event.headers) }
+          );
         }
       } else {
-        const settings = await fetchSystemSettings(supabase);
-        const countRes = await supabase.from('app_users').select('id', { count: 'exact', head: true });
-        const hasUsers = !countRes.error && (countRes.count ?? 0) > 0;
+        const settings = await fetchSystemSettings(cfg);
+        const countRes = await sbRest(cfg, 'app_users?select=id&limit=1', {
+          headers: { Prefer: 'count=exact' },
+          headOnly: true,
+        });
+        const hasUsers = countRes.ok && (countRes.count ?? 0) > 0;
         if (hasUsers && !settings.allow_register) {
-          const auth = await resolveSessionUser(supabase, event);
+          const auth = await resolveSessionUser(cfg, event);
           if (!auth.user) {
             return jsonResponse(403, { error: 'Registration is currently closed by Admin' });
           }
@@ -758,16 +872,9 @@ export async function handler(event) {
       const safeName = sanitizeFileName(originalName);
       const storagePath = `${folder}/${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${safeName}`;
 
-      const { error: uploadError } = await supabase.storage
-        .from(STORAGE_BUCKET)
-        .upload(storagePath, fileBuffer, {
-          contentType: mimeType,
-          cacheControl: '3600',
-          upsert: false,
-        });
-
-      if (uploadError) {
-        return jsonResponse(500, { error: uploadError.message });
+      const uploadRes = await sbStorageUpload(cfg, storagePath, fileBuffer, mimeType);
+      if (!uploadRes.ok) {
+        return jsonResponse(500, { error: uploadRes.error });
       }
 
       return jsonResponse(201, {
@@ -777,42 +884,39 @@ export async function handler(event) {
       });
     }
 
-    /* ---------- GET /api/files/* (Server-side Storage Proxy) ---------- */
+    /* ---------- GET /api/files/* ---------- */
     if (method === 'GET' && route.startsWith('/files/')) {
       const storagePath = sanitizeStoragePath(route.slice('/files/'.length));
-      if (!storagePath) {
-        return jsonResponse(400, { error: 'Invalid file path.' });
+      if (!storagePath) return jsonResponse(400, { error: 'Invalid file path.' });
+
+      const dl = await sbStorageDownload(cfg, storagePath);
+      if (!dl.ok || !dl.buffer) {
+        return jsonResponse(dl.status === 404 ? 404 : 500, {
+          error: dl.error || 'File not found.',
+        });
       }
 
-      const { data, error } = await supabase.storage.from(STORAGE_BUCKET).download(storagePath);
-      if (error || !data) {
-        return jsonResponse(404, { error: 'File not found.' });
-      }
-
-      const arrayBuf = await data.arrayBuffer();
-      const buffer = Buffer.from(arrayBuf);
-      const download = event.queryStringParameters?.download === '1';
+      const isDownload = event.queryStringParameters?.download === '1';
       const baseFileName = storagePath.split('/').pop() || 'file';
-      const contentType = data.type || 'application/octet-stream';
 
       return {
         statusCode: 200,
         isBase64Encoded: true,
         headers: {
-          'Content-Type': contentType,
-          'Content-Length': String(buffer.length),
+          'Content-Type': dl.contentType,
+          'Content-Length': String(dl.buffer.length),
           'Cache-Control': 'private, max-age=3600',
           'X-Content-Type-Options': 'nosniff',
-          'Content-Disposition': download
+          'Content-Disposition': isDownload
             ? `attachment; filename="${sanitizeFileName(baseFileName)}"`
             : 'inline',
         },
-        body: buffer.toString('base64'),
+        body: dl.buffer.toString('base64'),
       };
     }
 
-    /* ---------- Authenticated Routes Below ---------- */
-    const auth = await resolveSessionUser(supabase, event);
+    /* ---------- Authenticated Routes ---------- */
+    const auth = await resolveSessionUser(cfg, event);
     if (!auth.user) {
       return jsonResponse(
         auth.status,
@@ -824,9 +928,9 @@ export async function handler(event) {
 
     /* ---------- GET /api/me ---------- */
     if (method === 'GET' && route === '/me') {
-      const settings = await fetchSystemSettings(supabase);
+      const settings = await fetchSystemSettings(cfg);
       return jsonResponse(200, {
-        user: normalizeProxyUserAvatar(sessionUser),
+        user: toSafeUser(sessionUser),
         settings: {
           id: 1,
           allow_login: settings.allow_login,
@@ -838,24 +942,24 @@ export async function handler(event) {
     /* ---------- GET /api/sync ---------- */
     if (method === 'GET' && route === '/sync') {
       const [usersRes, itemsRes, settings] = await Promise.all([
-        supabase
-          .from('app_users')
-          .select('id, username, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('app_items')
-          .select('id, title, description, file_url, file_name, created_by, created_at')
-          .order('created_at', { ascending: false }),
-        fetchSystemSettings(supabase),
+        sbRest(
+          cfg,
+          'app_users?select=id,username,avatar_url,theme_preference,is_online,is_admin,is_blocked,created_at&order=created_at.desc'
+        ),
+        sbRest(
+          cfg,
+          'app_items?select=id,title,description,file_url,file_name,created_by,created_at&order=created_at.desc'
+        ),
+        fetchSystemSettings(cfg),
       ]);
 
-      if (usersRes.error) return jsonResponse(500, { error: usersRes.error.message });
-      if (itemsRes.error) return jsonResponse(500, { error: itemsRes.error.message });
+      if (!usersRes.ok) return jsonResponse(500, { error: usersRes.error });
+      if (!itemsRes.ok) return jsonResponse(500, { error: itemsRes.error });
 
       return jsonResponse(200, {
-        currentUser: normalizeProxyUserAvatar(sessionUser),
-        users: (usersRes.data || []).map(normalizeProxyUserAvatar),
-        items: (itemsRes.data || []).map(normalizeProxyItemUrl),
+        currentUser: toSafeUser(sessionUser),
+        users: (Array.isArray(usersRes.data) ? usersRes.data : []).map(toSafeUser),
+        items: (Array.isArray(itemsRes.data) ? itemsRes.data : []).map(toSafeItem),
         settings: {
           id: 1,
           allow_login: settings.allow_login,
@@ -875,25 +979,28 @@ export async function handler(event) {
       const description = body.description ? String(body.description).trim().slice(0, 2000) : null;
       const rawUrl = body.file_url ? String(body.file_url).trim() : null;
       const safeFileUrl =
-        rawUrl && rawUrl.startsWith('/api/files/') && sanitizeStoragePath(rawUrl.slice('/api/files/'.length))
+        rawUrl &&
+        rawUrl.startsWith('/api/files/') &&
+        sanitizeStoragePath(rawUrl.slice('/api/files/'.length))
           ? rawUrl
           : null;
       const fileName = body.file_name ? String(body.file_name).trim().slice(0, 200) : null;
 
-      const { data, error } = await supabase
-        .from('app_items')
-        .insert({
+      const insertRes = await sbRest(cfg, 'app_items', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: {
           title: title.slice(0, 160),
           description,
           file_url: safeFileUrl,
           file_name: safeFileUrl ? fileName : null,
           created_by: sessionUser.username,
-        })
-        .select('id, title, description, file_url, file_name, created_by, created_at')
-        .single();
+        },
+      });
 
-      if (error) return jsonResponse(500, { error: error.message });
-      return jsonResponse(201, { item: normalizeProxyItemUrl(data) });
+      if (!insertRes.ok) return jsonResponse(500, { error: insertRes.error });
+      const created = Array.isArray(insertRes.data) ? insertRes.data[0] : insertRes.data;
+      return jsonResponse(201, { item: toSafeItem(created) });
     }
 
     /* ---------- PATCH /api/items/:id ---------- */
@@ -904,13 +1011,12 @@ export async function handler(event) {
       const body = parseBody(event);
       if (!body) return jsonResponse(400, { error: 'Invalid JSON request body.' });
 
-      const { data: existing, error: fetchErr } = await supabase
-        .from('app_items')
-        .select('id, file_url, created_by')
-        .eq('id', itemId)
-        .maybeSingle();
-
-      if (fetchErr) return jsonResponse(500, { error: fetchErr.message });
+      const existingRes = await sbRest(
+        cfg,
+        `app_items?select=id,file_url,created_by&id=${eqFilter(itemId)}`
+      );
+      if (!existingRes.ok) return jsonResponse(500, { error: existingRes.error });
+      const existing = Array.isArray(existingRes.data) ? existingRes.data[0] : null;
       if (!existing) return jsonResponse(404, { error: 'Item not found.' });
 
       if (!sessionUser.is_admin && existing.created_by !== sessionUser.username) {
@@ -929,7 +1035,9 @@ export async function handler(event) {
             : existing.file_url;
 
       const safeNextUrl =
-        nextUrlRaw && nextUrlRaw.startsWith('/api/files/') && sanitizeStoragePath(nextUrlRaw.slice('/api/files/'.length))
+        nextUrlRaw &&
+        nextUrlRaw.startsWith('/api/files/') &&
+        sanitizeStoragePath(nextUrlRaw.slice('/api/files/'.length))
           ? nextUrlRaw
           : nextUrlRaw === null
             ? null
@@ -941,29 +1049,26 @@ export async function handler(event) {
           : null
         : null;
 
-      const { data, error } = await supabase
-        .from('app_items')
-        .update({
+      const updateRes = await sbRest(cfg, `app_items?id=${eqFilter(itemId)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: {
           title: title.slice(0, 160),
           description,
           file_url: safeNextUrl,
           file_name: nextName,
-        })
-        .eq('id', itemId)
-        .select('id, title, description, file_url, file_name, created_by, created_at')
-        .single();
+        },
+      });
 
-      if (error) return jsonResponse(500, { error: error.message });
+      if (!updateRes.ok) return jsonResponse(500, { error: updateRes.error });
 
-      // Clean up replaced/removed file from storage
       if (existing.file_url && existing.file_url !== safeNextUrl) {
-        const oldPath = extractStoragePathFromAppUrl(existing.file_url);
-        if (oldPath) {
-          await supabase.storage.from(STORAGE_BUCKET).remove([oldPath]);
-        }
+        const oldPath = extractStoragePathFromUrl(existing.file_url);
+        if (oldPath) await sbStorageRemove(cfg, [oldPath]);
       }
 
-      return jsonResponse(200, { item: normalizeProxyItemUrl(data) });
+      const updated = Array.isArray(updateRes.data) ? updateRes.data[0] : updateRes.data;
+      return jsonResponse(200, { item: toSafeItem(updated) });
     }
 
     /* ---------- DELETE /api/items/:id ---------- */
@@ -971,39 +1076,37 @@ export async function handler(event) {
       const itemId = route.slice('/items/'.length);
       if (!itemId) return jsonResponse(400, { error: 'Missing item ID.' });
 
-      const { data: existing, error: fetchErr } = await supabase
-        .from('app_items')
-        .select('id, file_url, created_by')
-        .eq('id', itemId)
-        .maybeSingle();
-
-      if (fetchErr) return jsonResponse(500, { error: fetchErr.message });
+      const existingRes = await sbRest(
+        cfg,
+        `app_items?select=id,file_url,created_by&id=${eqFilter(itemId)}`
+      );
+      if (!existingRes.ok) return jsonResponse(500, { error: existingRes.error });
+      const existing = Array.isArray(existingRes.data) ? existingRes.data[0] : null;
       if (!existing) return jsonResponse(404, { error: 'Item not found.' });
 
       if (!sessionUser.is_admin && existing.created_by !== sessionUser.username) {
         return jsonResponse(403, { error: 'You can only delete items you created.' });
       }
 
-      const { error } = await supabase.from('app_items').delete().eq('id', itemId);
-      if (error) return jsonResponse(500, { error: error.message });
+      const delRes = await sbRest(cfg, `app_items?id=${eqFilter(itemId)}`, {
+        method: 'DELETE',
+      });
+      if (!delRes.ok) return jsonResponse(500, { error: delRes.error });
 
       if (existing.file_url) {
-        const oldPath = extractStoragePathFromAppUrl(existing.file_url);
-        if (oldPath) {
-          await supabase.storage.from(STORAGE_BUCKET).remove([oldPath]);
-        }
+        const oldPath = extractStoragePathFromUrl(existing.file_url);
+        if (oldPath) await sbStorageRemove(cfg, [oldPath]);
       }
 
       return jsonResponse(200, { ok: true, id: itemId });
     }
 
-    /* ---------- Admin-Only Routes Below ---------- */
+    /* ---------- Admin Routes ---------- */
     if (route.startsWith('/admin/')) {
       if (!sessionUser.is_admin) {
         return jsonResponse(403, { code: 'FORBIDDEN', error: 'Admin access required.' });
       }
 
-      /* POST /api/admin/users — Add Member Immediately */
       if (method === 'POST' && route === '/admin/users') {
         const body = parseBody(event);
         if (!body) return jsonResponse(400, { error: 'Invalid JSON request body.' });
@@ -1014,36 +1117,32 @@ export async function handler(event) {
         if (!cleanName) return jsonResponse(400, { error: 'Member name is required.' });
         if (rawPassword.length === 0) return jsonResponse(400, { error: 'Password is required.' });
 
-        const { data: existing } = await supabase
-          .from('app_users')
-          .select('id')
-          .ilike('username', cleanName)
-          .limit(1);
-
-        if (existing && existing.length > 0) {
+        const existingRes = await sbRest(
+          cfg,
+          `app_users?select=id&username=${ilikeFilter(cleanName)}&limit=1`
+        );
+        if (existingRes.ok && Array.isArray(existingRes.data) && existingRes.data.length > 0) {
           return jsonResponse(409, { error: `The name "${cleanName}" is already registered.` });
         }
 
-        const { data: created, error } = await supabase
-          .from('app_users')
-          .insert({
+        const insertRes = await sbRest(cfg, 'app_users', {
+          method: 'POST',
+          headers: { Prefer: 'return=representation' },
+          body: {
             username: cleanName,
             password: hashPassword(rawPassword),
-            avatar_url: sanitizeAvatarInput(body.avatar_url) || 'preset:slate',
+            avatar_url: sanitizeAvatarInput(body.avatar_url) || 'color:#64748b',
             theme_preference: 'dark',
             is_online: false,
             is_admin: isAdmin,
-            is_blocked: false,
-            created_at: new Date().toISOString(),
-          })
-          .select('id, username, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-          .single();
+          },
+        });
+        if (!insertRes.ok) return jsonResponse(500, { error: insertRes.error });
 
-        if (error) return jsonResponse(500, { error: error.message });
-        return jsonResponse(201, { user: normalizeProxyUserAvatar(created) });
+        const created = Array.isArray(insertRes.data) ? insertRes.data[0] : insertRes.data;
+        return jsonResponse(201, { user: toSafeUser(created) });
       }
 
-      /* DELETE /api/admin/users/:id — Remove Member Immediately */
       if (method === 'DELETE' && route.startsWith('/admin/users/')) {
         const targetId = route.slice('/admin/users/'.length);
         if (!targetId) return jsonResponse(400, { error: 'Missing user ID.' });
@@ -1051,12 +1150,13 @@ export async function handler(event) {
           return jsonResponse(400, { error: 'You cannot delete your own active Admin account.' });
         }
 
-        const { error } = await supabase.from('app_users').delete().eq('id', targetId);
-        if (error) return jsonResponse(500, { error: error.message });
+        const delRes = await sbRest(cfg, `app_users?id=${eqFilter(targetId)}`, {
+          method: 'DELETE',
+        });
+        if (!delRes.ok) return jsonResponse(500, { error: delRes.error });
         return jsonResponse(200, { ok: true, id: targetId });
       }
 
-      /* PATCH /api/admin/users/:id/block — Block / Unblock Member */
       if (method === 'PATCH' && /^\/admin\/users\/[^/]+\/block$/.test(route)) {
         const targetId = route.split('/')[3];
         const body = parseBody(event);
@@ -1067,23 +1167,20 @@ export async function handler(event) {
           return jsonResponse(400, { error: 'You cannot block your own Admin account.' });
         }
 
-        const updatePayload = {
-          is_blocked: body.is_blocked,
-          ...(body.is_blocked ? { is_online: false } : {}),
-        };
+        const updateRes = await sbRest(cfg, `app_users?id=${eqFilter(targetId)}`, {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: {
+            is_blocked: body.is_blocked,
+            ...(body.is_blocked ? { is_online: false } : {}),
+          },
+        });
+        if (!updateRes.ok) return jsonResponse(500, { error: updateRes.error });
 
-        const { data, error } = await supabase
-          .from('app_users')
-          .update(updatePayload)
-          .eq('id', targetId)
-          .select('id, username, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-          .single();
-
-        if (error) return jsonResponse(500, { error: error.message });
-        return jsonResponse(200, { user: normalizeProxyUserAvatar(data) });
+        const updated = Array.isArray(updateRes.data) ? updateRes.data[0] : updateRes.data;
+        return jsonResponse(200, { user: toSafeUser(updated) });
       }
 
-      /* PATCH /api/admin/users/:id/role — Toggle Admin role */
       if (method === 'PATCH' && /^\/admin\/users\/[^/]+\/role$/.test(route)) {
         const targetId = route.split('/')[3];
         const body = parseBody(event);
@@ -1094,47 +1191,44 @@ export async function handler(event) {
           return jsonResponse(400, { error: 'You cannot remove your own Admin role.' });
         }
 
-        const { data, error } = await supabase
-          .from('app_users')
-          .update({ is_admin: body.is_admin })
-          .eq('id', targetId)
-          .select('id, username, avatar_url, theme_preference, is_online, is_admin, is_blocked, created_at')
-          .single();
+        const updateRes = await sbRest(cfg, `app_users?id=${eqFilter(targetId)}`, {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: { is_admin: body.is_admin },
+        });
+        if (!updateRes.ok) return jsonResponse(500, { error: updateRes.error });
 
-        if (error) return jsonResponse(500, { error: error.message });
-        return jsonResponse(200, { user: normalizeProxyUserAvatar(data) });
+        const updated = Array.isArray(updateRes.data) ? updateRes.data[0] : updateRes.data;
+        return jsonResponse(200, { user: toSafeUser(updated) });
       }
 
-      /* PATCH /api/admin/settings — Global Access Switches */
       if (method === 'PATCH' && route === '/admin/settings') {
         const body = parseBody(event);
         if (!body) return jsonResponse(400, { error: 'Invalid JSON request body.' });
 
-        const current = await fetchSystemSettings(supabase);
+        const current = await fetchSystemSettings(cfg);
         const nextAllowLogin =
           typeof body.allow_login === 'boolean' ? body.allow_login : current.allow_login;
         const nextAllowRegister =
           typeof body.allow_register === 'boolean' ? body.allow_register : current.allow_register;
 
-        const { data, error } = await supabase
-          .from('system_settings')
-          .upsert(
-            {
-              id: 1,
-              allow_login: nextAllowLogin,
-              allow_register: nextAllowRegister,
-            },
-            { onConflict: 'id' }
-          )
-          .select('id, allow_login, allow_register')
-          .single();
+        const upsertRes = await sbRest(cfg, 'system_settings?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+          body: {
+            id: 1,
+            allow_login: nextAllowLogin,
+            allow_register: nextAllowRegister,
+          },
+        });
+        if (!upsertRes.ok) return jsonResponse(500, { error: upsertRes.error });
 
-        if (error) return jsonResponse(500, { error: error.message });
+        const saved = Array.isArray(upsertRes.data) ? upsertRes.data[0] : upsertRes.data;
         return jsonResponse(200, {
           settings: {
             id: 1,
-            allow_login: data.allow_login !== false,
-            allow_register: data.allow_register !== false,
+            allow_login: saved ? saved.allow_login !== false : nextAllowLogin,
+            allow_register: saved ? saved.allow_register !== false : nextAllowRegister,
           },
         });
       }
@@ -1143,7 +1237,7 @@ export async function handler(event) {
     return jsonResponse(404, { error: `Unknown API route: ${method} ${route}` });
   } catch (err) {
     return jsonResponse(500, {
-      error: err instanceof Error ? err.message : 'Internal server error.',
+      error: err instanceof Error ? err.message : String(err),
     });
   }
 }

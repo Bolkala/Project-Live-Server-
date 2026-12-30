@@ -8,21 +8,19 @@ import {
   AlertCircle,
   Lock,
   ShieldCheck,
-  Copy,
-  Check,
-  ChevronDown,
-  ChevronUp,
+  Info,
 } from 'lucide-react';
 import type { AppUser, SystemSettings } from '../types';
 import {
   fetchBootstrap,
   interpretApiError,
+  isPreviewModeError,
   loginAccount,
+  PREVIEW_MODE_MESSAGE,
   registerAccount,
   uploadFileProxy,
   validateFileSize,
 } from '../lib/api';
-import { SUPABASE_SETUP_SQL } from '../lib/sqlReference';
 import { Avatar, AVATAR_COLOR_PRESETS } from './Avatar';
 
 interface AuthScreenProps {
@@ -50,6 +48,7 @@ export function AuthScreen({
     allow_register: true,
   });
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [previewMode, setPreviewMode] = useState(false);
 
   // Register avatar options
   const [selectedPreset, setSelectedPreset] = useState<string>(AVATAR_COLOR_PRESETS[0].id);
@@ -59,8 +58,6 @@ export function AuthScreen({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [showSqlHint, setShowSqlHint] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -72,16 +69,21 @@ export function AuthScreen({
         setHasUsers(res.hasUsers);
         setSettings(res.settings);
         setBackendError(null);
+        setPreviewMode(false);
         // Guide brand-new empty workspaces straight to first Admin setup
         if (!res.hasUsers) {
           setMode('register');
         }
       } catch (err) {
         if (!active) return;
-        const parsed = interpretApiError(err, 'Connecting to backend');
-        setBackendError(parsed.message);
-        if (parsed.kind === 'table_missing' || parsed.kind === 'not_configured') {
-          setShowSqlHint(true);
+        if (isPreviewModeError(err)) {
+          setPreviewMode(true);
+          setBackendError(null);
+          setErrorMsg(null);
+        } else {
+          const parsed = interpretApiError(err, 'Connecting to backend');
+          setPreviewMode(false);
+          setBackendError(parsed.message);
         }
       } finally {
         if (active) setBootLoading(false);
@@ -115,8 +117,14 @@ export function AuthScreen({
       const uploaded = await uploadFileProxy(file, 'avatars');
       setUploadedAvatarUrl(uploaded.fileUrl);
     } catch (err) {
-      const parsed = interpretApiError(err, 'Avatar upload');
-      setErrorMsg(parsed.message);
+      if (isPreviewModeError(err)) {
+        setPreviewMode(true);
+        setBackendError(null);
+        setErrorMsg(null);
+      } else {
+        const parsed = interpretApiError(err, 'Avatar upload');
+        setErrorMsg(parsed.message);
+      }
     } finally {
       setUploadingAvatar(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -146,30 +154,25 @@ export function AuthScreen({
         onAuthenticated(user, true);
       }
     } catch (err) {
-      const parsed = interpretApiError(
-        err,
-        mode === 'login' ? 'Sign in' : 'Registration'
-      );
-      setErrorMsg(parsed.message);
-      if (parsed.kind === 'table_missing' || parsed.kind === 'not_configured') {
-        setShowSqlHint(true);
+      if (isPreviewModeError(err)) {
+        setPreviewMode(true);
+        setBackendError(null);
+        setErrorMsg(null);
+      } else {
+        const parsed = interpretApiError(
+          err,
+          mode === 'login' ? 'Sign in' : 'Registration'
+        );
+        setErrorMsg(parsed.message);
       }
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleCopySql = async () => {
-    try {
-      await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
-      setCopiedSql(true);
-      setTimeout(() => setCopiedSql(false), 1800);
-    } catch {
-      // Clipboard may be unavailable
-    }
-  };
-
-  const visibleError = errorMsg || externalNotice || null;
+  const rawVisibleError = errorMsg || externalNotice || null;
+  const visibleError =
+    previewMode && rawVisibleError === PREVIEW_MODE_MESSAGE ? null : rawVisibleError;
 
   return (
     <div className="min-h-screen w-full flex items-center justify-center p-4 sm:p-6 bg-[#090c10] text-slate-100 relative overflow-hidden">
@@ -234,8 +237,19 @@ export function AuthScreen({
             </button>
           </div>
 
+          {/* Single-line AI Studio preview mode notice */}
+          {previewMode && (
+            <div
+              role="status"
+              className="mb-4 flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-700/80 bg-[#090c10] text-slate-300 text-xs whitespace-nowrap overflow-hidden"
+            >
+              <Info className="w-3.5 h-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+              <span className="truncate">{PREVIEW_MODE_MESSAGE}</span>
+            </div>
+          )}
+
           {/* Backend configuration error notice */}
-          {backendError && (
+          {!previewMode && backendError && (
             <div
               role="alert"
               className="mb-4 flex items-start gap-2.5 p-3 rounded-lg border border-amber-900/70 bg-amber-950/40 text-amber-200 text-xs leading-relaxed"
@@ -246,7 +260,7 @@ export function AuthScreen({
           )}
 
           {/* First-user Admin notice */}
-          {!bootLoading && !backendError && !hasUsers && mode === 'register' && (
+          {!bootLoading && !previewMode && !backendError && !hasUsers && mode === 'register' && (
             <div className="mb-4 flex items-start gap-2.5 p-3 rounded-lg border border-emerald-900/70 bg-emerald-950/35 text-emerald-200 text-xs leading-relaxed">
               <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" aria-hidden="true" />
               <span>
@@ -406,52 +420,6 @@ export function AuthScreen({
               </button>
             </form>
           )}
-
-          {/* Optional SQL migration helper */}
-          <div className="mt-5 pt-4 border-t border-slate-800/80">
-            <button
-              type="button"
-              onClick={() => setShowSqlHint((prev) => !prev)}
-              className="w-full flex items-center justify-between text-xs text-slate-500 hover:text-slate-300 transition-colors"
-            >
-              <span>Database SQL setup & migration reference</span>
-              {showSqlHint ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            {showSqlHint && (
-              <div className="mt-3 space-y-2 animate-fade-in">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-slate-400">
-                    Sets up tables, columns, and <span className="font-mono">system_settings</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopySql()}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-700 text-slate-300 hover:bg-slate-800 whitespace-nowrap shrink-0"
-                  >
-                    {copiedSql ? (
-                      <>
-                        <Check className="w-3 h-3 text-emerald-400" />
-                        Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3" />
-                        Copy SQL
-                      </>
-                    )}
-                  </button>
-                </div>
-                <pre className="max-h-44 overflow-auto p-3 rounded-lg bg-[#090c10] border border-slate-800 text-[11px] font-mono text-slate-300 leading-relaxed">
-                  <code>{SUPABASE_SETUP_SQL}</code>
-                </pre>
-              </div>
-            )}
-          </div>
         </div>
       </div>
     </div>

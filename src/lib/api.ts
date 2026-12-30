@@ -28,6 +28,19 @@ export class ApiError extends Error {
   }
 }
 
+export const PREVIEW_MODE_MESSAGE =
+  'Preview Mode — Connect via Netlify deployment to test live database.';
+
+export function isPreviewModeError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  return (
+    err.status === 404 ||
+    err.status === 503 ||
+    err.code === 'NOT_CONFIGURED' ||
+    err.code === 'NETWORK_ERROR'
+  );
+}
+
 export function isSafeAssetUrl(rawUrl: string | null | undefined): rawUrl is string {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   const trimmed = rawUrl.trim();
@@ -291,13 +304,12 @@ export function interpretApiError(err: unknown, context: string): AppAlert {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   if (err instanceof ApiError) {
-    if (err.code === 'NOT_CONFIGURED') {
+    if (isPreviewModeError(err)) {
       return {
         id,
         kind: 'not_configured',
-        title: 'Backend Environment Variables Missing',
-        message: err.message,
-        hint: 'Add SUPABASE_URL and SUPABASE_ANON_KEY in your Netlify Environment Variables (or local .env) and redeploy.',
+        title: 'Preview Mode',
+        message: PREVIEW_MODE_MESSAGE,
       };
     }
     if (err.code === 'BLOCKED') {
@@ -338,7 +350,6 @@ export function interpretApiError(err: unknown, context: string): AppAlert {
         kind: 'table_missing',
         title: 'Database Table or Column Missing',
         message: `${context}: ${err.message}`,
-        hint: 'Run the SQL setup & migration script in your Supabase SQL Editor.',
       };
     }
     if (err.code === 'FORBIDDEN') {
@@ -347,15 +358,6 @@ export function interpretApiError(err: unknown, context: string): AppAlert {
         kind: 'forbidden',
         title: 'Access Denied',
         message: err.message,
-      };
-    }
-    if (err.code === 'NETWORK_ERROR') {
-      return {
-        id,
-        kind: 'network',
-        title: 'Network Error',
-        message: `${context}: ${err.message}`,
-        hint: 'Check your connection or verify the serverless function is running.',
       };
     }
     return {

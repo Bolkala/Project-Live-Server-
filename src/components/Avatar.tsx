@@ -3,17 +3,29 @@ import { isSafeAssetUrl } from '../lib/api';
 import { getInitials } from '../lib/utils';
 
 export const AVATAR_COLOR_PRESETS = [
-  { id: 'preset:emerald', label: 'Emerald', bgClass: 'bg-emerald-600 text-white' },
-  { id: 'preset:sky', label: 'Sky', bgClass: 'bg-sky-600 text-white' },
-  { id: 'preset:violet', label: 'Violet', bgClass: 'bg-violet-600 text-white' },
-  { id: 'preset:amber', label: 'Amber', bgClass: 'bg-amber-600 text-white' },
-  { id: 'preset:rose', label: 'Rose', bgClass: 'bg-rose-600 text-white' },
-  { id: 'preset:slate', label: 'Slate', bgClass: 'bg-slate-600 text-white' },
+  { id: 'color:#10b981', hex: '#10b981', label: 'Emerald', bgClass: 'bg-emerald-500 text-white' },
+  { id: 'color:#0ea5e9', hex: '#0ea5e9', label: 'Sky', bgClass: 'bg-sky-500 text-white' },
+  { id: 'color:#8b5cf6', hex: '#8b5cf6', label: 'Violet', bgClass: 'bg-violet-500 text-white' },
+  { id: 'color:#f59e0b', hex: '#f59e0b', label: 'Amber', bgClass: 'bg-amber-500 text-white' },
+  { id: 'color:#f43f5e', hex: '#f43f5e', label: 'Rose', bgClass: 'bg-rose-500 text-white' },
+  { id: 'color:#64748b', hex: '#64748b', label: 'Slate', bgClass: 'bg-slate-500 text-white' },
 ] as const;
 
-const PRESET_CLASS_MAP = new Map<string, string>(
-  AVATAR_COLOR_PRESETS.map((p) => [p.id, p.bgClass])
-);
+const PRESET_CLASS_MAP = new Map<string, string>([
+  ['color:#10b981', 'bg-emerald-600 text-white'],
+  ['color:#0ea5e9', 'bg-sky-600 text-white'],
+  ['color:#8b5cf6', 'bg-violet-600 text-white'],
+  ['color:#f59e0b', 'bg-amber-600 text-white'],
+  ['color:#f43f5e', 'bg-rose-600 text-white'],
+  ['color:#64748b', 'bg-slate-600 text-white'],
+  // Backward compatibility for earlier preset tokens
+  ['preset:emerald', 'bg-emerald-600 text-white'],
+  ['preset:sky', 'bg-sky-600 text-white'],
+  ['preset:violet', 'bg-violet-600 text-white'],
+  ['preset:amber', 'bg-amber-600 text-white'],
+  ['preset:rose', 'bg-rose-600 text-white'],
+  ['preset:slate', 'bg-slate-600 text-white'],
+]);
 
 const DEFAULT_TONES = [
   'bg-emerald-600 text-white',
@@ -30,6 +42,11 @@ function getToneForName(name: string): string {
     hash = (hash * 31 + name.charCodeAt(i)) | 0;
   }
   return DEFAULT_TONES[Math.abs(hash) % DEFAULT_TONES.length];
+}
+
+function isSafeImageDataUrl(src: string | null | undefined): boolean {
+  if (!src) return false;
+  return /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(src.trim());
 }
 
 interface AvatarProps {
@@ -54,8 +71,10 @@ export function Avatar({ name, src, size = 'sm', className = '' }: AvatarProps) 
     setHasError(false);
   }, [src]);
 
-  const validSrc = isSafeAssetUrl(src) && !hasError ? src : null;
-  const presetClass = src ? PRESET_CLASS_MAP.get(src) : undefined;
+  const isRasterData = isSafeImageDataUrl(src);
+  const validSrc = (isSafeAssetUrl(src) || isRasterData) && !hasError ? src : null;
+  const presetKey = src ? src.trim().toLowerCase() : '';
+  const presetClass = presetKey ? PRESET_CLASS_MAP.get(presetKey) : undefined;
   const label = name?.trim() || 'User';
 
   if (validSrc) {
