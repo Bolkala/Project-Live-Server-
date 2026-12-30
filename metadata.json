@@ -1,0 +1,6 @@
+{
+  "name": "Project Live Server",
+  "description": "Real-time collaborative workspace powered by Supabase Realtime database sync, file storage, and synced user profiles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
