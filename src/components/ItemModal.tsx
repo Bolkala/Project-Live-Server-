@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, type FormEvent, type DragEvent } from 'react';
 import { X, Upload, File as FileIcon, Trash2, AlertCircle, Loader2 } from 'lucide-react';
 import type { AppItem } from '../types';
-import { MAX_FILE_SIZE_BYTES, validateFileSize } from '../lib/supabase';
+import { MAX_FILE_SIZE_BYTES, validateFileSize } from '../lib/api';
 import { formatFileSize } from '../lib/utils';
 
 export interface ItemFormPayload {

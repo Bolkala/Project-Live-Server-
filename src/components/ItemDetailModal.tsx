@@ -9,7 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { AppItem, AppUser } from '../types';
-import { isSafeHttpUrl } from '../lib/supabase';
+import { isSafeAssetUrl } from '../lib/api';
 import { formatExactTimestamp, isPdfFile } from '../lib/utils';
 import { Avatar } from './Avatar';
 import { FilePreview } from './FilePreview';
@@ -46,7 +46,12 @@ export function ItemDetailModal({
 
   if (!item) return null;
 
-  const safeFileUrl = isSafeHttpUrl(item.file_url) ? item.file_url : null;
+  const safeFileUrl = isSafeAssetUrl(item.file_url) ? item.file_url : null;
+  const downloadUrl = safeFileUrl
+    ? safeFileUrl.startsWith('/api/files/')
+      ? `${safeFileUrl}?download=1`
+      : safeFileUrl
+    : null;
   const authorName = item.created_by || author?.username || 'Anonymous';
   const isPdf = safeFileUrl ? isPdfFile(item.file_name, safeFileUrl) : false;
 
@@ -155,7 +160,7 @@ export function ItemDetailModal({
                     )}
                   </button>
                   <a
-                    href={safeFileUrl}
+                    href={downloadUrl || safeFileUrl}
                     download={item.file_name || true}
                     target="_blank"
                     rel="noopener noreferrer"

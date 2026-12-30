@@ -7,21 +7,27 @@ import {
   Settings,
   UserCircle2,
   LogOut,
+  ShieldCheck,
 } from 'lucide-react';
 import {
-  deleteFileFromBucket,
-  interpretSupabaseError,
-  runConnectionDiagnostics,
-  setUserOnlineStatus,
-  supabase,
-  uploadFileToBucket,
-} from './lib/supabase';
+  ApiError,
+  createItemApi,
+  deleteItemApi,
+  fetchCurrentSession,
+  fetchDiagnostics,
+  fetchSyncState,
+  interpretApiError,
+  logoutAccount,
+  updateItemApi,
+  uploadFileProxy,
+} from './lib/api';
 import type {
   AppAlert,
   AppItem,
   AppUser,
   ConnectionDiagnostics,
-  RealtimeStatus,
+  SyncStatus,
+  SystemSettings,
   ToastMessage,
   WorkspaceView,
 } from './types';
@@ -37,8 +43,6 @@ import { ItemModal, type ItemFormPayload } from './components/ItemModal';
 import { ItemDetailModal } from './components/ItemDetailModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 
-const SESSION_USER_KEY = 'pls_session_user';
-
 const NAV_TABS: Array<{ id: WorkspaceView; label: string; icon: typeof Home }> = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'files', label: 'Files', icon: FolderOpen },
@@ -47,70 +51,37 @@ const NAV_TABS: Array<{ id: WorkspaceView; label: string; icon: typeof Home }> =
   { id: 'setting', label: 'Setting', icon: Settings },
 ];
 
-function readSessionUser(): AppUser | null {
-  try {
-    const raw = localStorage.getItem(SESSION_USER_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<AppUser>;
-    if (!parsed?.id || !parsed?.username) return null;
-    return {
-      id: parsed.id,
-      username: parsed.username,
-      avatar_url: parsed.avatar_url ?? null,
-      theme_preference: 'dark',
-      is_online: true,
-      created_at: parsed.created_at ?? null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function saveSessionUser(user: AppUser): void {
-  try {
-    const safeCopy: AppUser = {
-      id: user.id,
-      username: user.username,
-      avatar_url: user.avatar_url ?? null,
-      theme_preference: user.theme_preference ?? 'dark',
-      is_online: true,
-      created_at: user.created_at ?? null,
-    };
-    localStorage.setItem(SESSION_USER_KEY, JSON.stringify(safeCopy));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-function clearSessionUser(): void {
-  try {
-    localStorage.removeItem(SESSION_USER_KEY);
-  } catch {
-    // Ignore storage errors
-  }
-}
+const SYNC_INTERVAL_MS = 3000;
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<AppUser | null>(() => readSessionUser());
+  const [authChecking, setAuthChecking] = useState(true);
+  const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<WorkspaceView>('home');
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
   const [users, setUsers] = useState<AppUser[]>([]);
   const [usersLoading, setUsersLoading] = useState(true);
-  const [presenceUserIds, setPresenceUserIds] = useState<Set<string>>(new Set());
 
   const [items, setItems] = useState<AppItem[]>([]);
   const [itemsLoading, setItemsLoading] = useState(true);
   const [flashedIds, setFlashedIds] = useState<Set<string>>(new Set());
 
-  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('connecting');
+  const [settings, setSettings] = useState<SystemSettings>({
+    id: 1,
+    allow_login: true,
+    allow_register: true,
+  });
+
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('connecting');
   const [diagnostics, setDiagnostics] = useState<ConnectionDiagnostics | null>(null);
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
 
   const [alert, setAlert] = useState<AppAlert | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Upload / Edit / Detail / Delete state for Files tab
+  // Upload / Edit / Detail / Delete state
   const [uploadSubmitting, setUploadSubmitting] = useState(false);
   const [uploadStep, setUploadStep] = useState<string | null>(null);
   const [editingItem, setEditingItem] = useState<AppItem | null>(null);
@@ -122,13 +93,10 @@ export default function App() {
 
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const flashTimersRef = useRef<Map<string, number>>(new Map());
-  const currentUserIdRef = useRef<string | null>(currentUser?.id ?? null);
+  const prevItemIdsRef = useRef<Set<string>>(new Set());
+  const hasLoadedSyncOnceRef = useRef(false);
 
-  useEffect(() => {
-    currentUserIdRef.current = currentUser?.id ?? null;
-  }, [currentUser?.id]);
-
-  // Enforce Dark Mode as default across entire app
+  // Dark default theme
   useEffect(() => {
     document.documentElement.classList.add('dark');
   }, []);
@@ -170,8 +138,8 @@ export default function App() {
       next.add(id);
       return next;
     });
-    const existingTimer = flashTimersRef.current.get(id);
-    if (existingTimer) window.clearTimeout(existingTimer);
+    const prevTimer = flashTimersRef.current.get(id);
+    if (prevTimer) window.clearTimeout(prevTimer);
     const timer = window.setTimeout(() => {
       setFlashedIds((prev) => {
         const next = new Set(prev);
@@ -190,221 +158,169 @@ export default function App() {
     };
   }, []);
 
-  const fetchUsers = useCallback(async (isInitial = false) => {
-    if (isInitial) setUsersLoading(true);
-    try {
-      const { data, error } = await supabase
-        .from('app_users')
-        .select('id, username, avatar_url, theme_preference, is_online, created_at')
-        .order('created_at', { ascending: false });
+  const forceLogout = useCallback((notice: string) => {
+    setCurrentUser(null);
+    setUsers([]);
+    setItems([]);
+    setDetailItem(null);
+    setEditingItem(null);
+    setEditModalOpen(false);
+    setDeletingTarget(null);
+    setAccountMenuOpen(false);
+    setAuthNotice(notice);
+    hasLoadedSyncOnceRef.current = false;
+    prevItemIdsRef.current = new Set();
+  }, []);
 
-      if (error) {
-        setAlert(interpretSupabaseError(error, 'Loading users'));
-        return;
+  // Check existing HttpOnly session cookie on page load
+  useEffect(() => {
+    let active = true;
+    async function restore() {
+      try {
+        const session = await fetchCurrentSession();
+        if (!active) return;
+        setCurrentUser(session.user);
+        setSettings(session.settings);
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && err.code === 'BLOCKED') {
+          setAuthNotice('Your account has been blocked by the Admin');
+        }
+        setCurrentUser(null);
+      } finally {
+        if (active) setAuthChecking(false);
       }
+    }
+    void restore();
+    return () => {
+      active = false;
+    };
+  }, []);
 
-      const rows = (data ?? []) as AppUser[];
-      setUsers(rows);
+  const runSync = useCallback(
+    async (isInitial = false) => {
+      if (isInitial) {
+        setUsersLoading(true);
+        setItemsLoading(true);
+      }
+      try {
+        const data = await fetchSyncState();
+        setCurrentUser(data.currentUser);
+        setUsers(data.users);
+        setSettings(data.settings);
 
-      // Sync current session profile if still present in DB
-      const uid = currentUserIdRef.current;
-      if (uid) {
-        const found = rows.find((u) => u.id === uid);
-        if (found) {
-          setCurrentUser((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  username: found.username,
-                  avatar_url: found.avatar_url,
-                  created_at: found.created_at ?? prev.created_at,
-                }
-              : prev
-          );
-          saveSessionUser({ ...found, is_online: true });
+        // Highlight newly arrived items after initial sync
+        if (hasLoadedSyncOnceRef.current) {
+          for (const item of data.items) {
+            if (!prevItemIdsRef.current.has(item.id)) {
+              triggerFlash(item.id);
+            }
+          }
+        }
+        prevItemIdsRef.current = new Set(data.items.map((i) => i.id));
+        hasLoadedSyncOnceRef.current = true;
+
+        setItems(data.items);
+        setDetailItem((prev) =>
+          prev ? data.items.find((row) => row.id === prev.id) ?? null : null
+        );
+        setSyncStatus('connected');
+      } catch (err) {
+        if (err instanceof ApiError) {
+          if (err.code === 'BLOCKED') {
+            forceLogout('Your account has been blocked by the Admin');
+            return;
+          }
+          if (err.code === 'USER_REMOVED') {
+            forceLogout('Your account has been removed by the Admin');
+            return;
+          }
+          if (err.code === 'UNAUTHENTICATED') {
+            forceLogout('Your session expired. Please sign in again.');
+            return;
+          }
+        }
+        setSyncStatus(
+          typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
+        );
+        if (isInitial) {
+          setAlert(interpretApiError(err, 'Syncing workspace'));
+        }
+      } finally {
+        if (isInitial) {
+          setUsersLoading(false);
+          setItemsLoading(false);
         }
       }
-    } catch (err) {
-      setAlert(interpretSupabaseError(err, 'Loading users'));
-    } finally {
-      if (isInitial) setUsersLoading(false);
-    }
-  }, []);
+    },
+    [forceLogout, triggerFlash]
+  );
 
-  const fetchItems = useCallback(async (isInitial = false) => {
-    if (isInitial) setItemsLoading(true);
-    try {
-      const { data, error } = await supabase
-        .from('app_items')
-        .select('id, title, description, file_url, file_name, created_by, created_at')
-        .order('created_at', { ascending: false });
+  // Live polling sync while signed in (immediately catches Admin blocks, removals, new users & files)
+  useEffect(() => {
+    if (!currentUser?.id) return;
 
-      if (error) {
-        setAlert(interpretSupabaseError(error, 'Loading files'));
-        return;
+    setSyncStatus('connecting');
+    void runSync(true);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void runSync(false);
       }
-      setItems((data ?? []) as AppItem[]);
-    } catch (err) {
-      setAlert(interpretSupabaseError(err, 'Loading files'));
-    } finally {
-      if (isInitial) setItemsLoading(false);
-    }
-  }, []);
+    }, SYNC_INTERVAL_MS);
+
+    const handleFocus = () => void runSync(false);
+    const handleOnline = () => {
+      setSyncStatus('connecting');
+      void runSync(false);
+    };
+    const handleOffline = () => setSyncStatus('offline');
+
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [currentUser?.id, runSync]);
 
   const handleRunDiagnostics = useCallback(async () => {
     setCheckingDiagnostics(true);
     try {
-      const res = await runConnectionDiagnostics();
+      const res = await fetchDiagnostics();
       setDiagnostics(res);
+    } catch (err) {
+      setAlert(interpretApiError(err, 'Running diagnostics'));
     } finally {
       setCheckingDiagnostics(false);
     }
   }, []);
 
-  // Load live data & subscribe to Realtime postgres_changes + Presence when authenticated
-  useEffect(() => {
-    if (!currentUser) return;
-
-    const uid = currentUser.id;
-    void setUserOnlineStatus(uid, true);
-    void fetchUsers(true);
-    void fetchItems(true);
-
-    setRealtimeStatus('connecting');
-
-    const syncChannel = supabase
-      .channel('pls-workspace-realtime', {
-        config: {
-          presence: { key: uid },
-        },
-      })
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'app_users' },
-        (payload) => {
-          if (payload.eventType === 'INSERT') {
-            const incoming = payload.new as Partial<AppUser>;
-            if (!incoming?.id || !incoming?.username) return;
-            const safeUser: AppUser = {
-              id: incoming.id,
-              username: incoming.username,
-              avatar_url: incoming.avatar_url ?? null,
-              theme_preference: incoming.theme_preference ?? 'dark',
-              is_online: Boolean(incoming.is_online),
-              created_at: incoming.created_at ?? null,
-            };
-            setUsers((prev) =>
-              prev.some((u) => u.id === safeUser.id)
-                ? prev.map((u) => (u.id === safeUser.id ? safeUser : u))
-                : [safeUser, ...prev]
-            );
-          } else if (payload.eventType === 'UPDATE') {
-            const incoming = payload.new as Partial<AppUser>;
-            if (!incoming?.id || !incoming?.username) return;
-            const safeUser: AppUser = {
-              id: incoming.id,
-              username: incoming.username,
-              avatar_url: incoming.avatar_url ?? null,
-              theme_preference: incoming.theme_preference ?? 'dark',
-              is_online: Boolean(incoming.is_online),
-              created_at: incoming.created_at ?? null,
-            };
-            setUsers((prev) => {
-              if (!prev.some((u) => u.id === safeUser.id)) return [safeUser, ...prev];
-              return prev.map((u) => (u.id === safeUser.id ? safeUser : u));
-            });
-          } else if (payload.eventType === 'DELETE') {
-            const oldRow = payload.old as Partial<AppUser>;
-            if (!oldRow?.id) return;
-            setUsers((prev) => prev.filter((u) => u.id !== oldRow.id));
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'app_items' },
-        (payload) => {
-          if (payload.eventType === 'INSERT') {
-            const incoming = payload.new as AppItem;
-            if (!incoming?.id) return;
-            setItems((prev) => {
-              if (prev.some((r) => r.id === incoming.id)) {
-                return prev.map((r) => (r.id === incoming.id ? incoming : r));
-              }
-              return [incoming, ...prev].sort(
-                (a, b) =>
-                  (new Date(b.created_at).getTime() || 0) -
-                  (new Date(a.created_at).getTime() || 0)
-              );
-            });
-            triggerFlash(incoming.id);
-          } else if (payload.eventType === 'UPDATE') {
-            const updated = payload.new as AppItem;
-            if (!updated?.id) return;
-            setItems((prev) => {
-              if (!prev.some((r) => r.id === updated.id)) return [updated, ...prev];
-              return prev.map((r) => (r.id === updated.id ? updated : r));
-            });
-            setDetailItem((prev) => (prev?.id === updated.id ? updated : prev));
-            triggerFlash(updated.id);
-          } else if (payload.eventType === 'DELETE') {
-            const oldRow = payload.old as Partial<AppItem>;
-            if (!oldRow?.id) return;
-            setItems((prev) => prev.filter((r) => r.id !== oldRow.id));
-            setDetailItem((prev) => (prev?.id === oldRow.id ? null : prev));
-          }
-        }
-      )
-      .on('presence', { event: 'sync' }, () => {
-        const state = syncChannel.presenceState();
-        const ids = new Set<string>(Object.keys(state));
-        setPresenceUserIds(ids);
-      })
-      .subscribe(async (status) => {
-        if (status === 'SUBSCRIBED') {
-          setRealtimeStatus('connected');
-          await syncChannel.track({
-            user_id: uid,
-            username: currentUser.username,
-            online_at: new Date().toISOString(),
-          });
-        } else if (status === 'TIMED_OUT') {
-          setRealtimeStatus('reconnecting');
-        } else if (status === 'CHANNEL_ERROR') {
-          setRealtimeStatus('error');
-        } else if (status === 'CLOSED') {
-          setRealtimeStatus(
-            typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting'
-          );
-        }
-      });
-
-    return () => {
-      void supabase.removeChannel(syncChannel);
-    };
-  }, [currentUser?.id, currentUser?.username, fetchUsers, fetchItems, triggerFlash]);
-
-  // Exact live online count merging DB is_online=true and active Realtime Presence keys
-  const onlineCount = useMemo(() => {
+  const onlineUserIds = useMemo(() => {
     const ids = new Set<string>();
     for (const u of users) {
-      if (u.is_online) ids.add(u.id);
+      if (u.is_online && !u.is_blocked) ids.add(u.id);
     }
-    presenceUserIds.forEach((id) => ids.add(id));
-    if (currentUser?.id) ids.add(currentUser.id);
-    return ids.size;
-  }, [users, presenceUserIds, currentUser?.id]);
+    if (currentUser && !currentUser.is_blocked) ids.add(currentUser.id);
+    return ids;
+  }, [users, currentUser]);
 
   const handleAuthenticated = useCallback(
     (user: AppUser, isNewRegistration: boolean) => {
-      saveSessionUser(user);
+      setAuthNotice(null);
+      setAlert(null);
       setCurrentUser(user);
       setActiveTab('home');
-      setAlert(null);
       addToast(
         'success',
         isNewRegistration
-          ? `Welcome, ${user.username}! Account registered.`
+          ? user.is_admin
+            ? `Welcome, ${user.username}! You are registered as Admin.`
+            : `Welcome, ${user.username}! Account registered.`
           : `Signed in as ${user.username}.`
       );
     },
@@ -413,23 +329,27 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     setAccountMenuOpen(false);
-    const uid = currentUser?.id;
-    clearSessionUser();
-    setCurrentUser(null);
-    setPresenceUserIds(new Set());
-    setAlert(null);
-    if (uid) {
-      await setUserOnlineStatus(uid, false);
+    try {
+      await logoutAccount();
+    } catch {
+      // Clear local UI state regardless
     }
-  }, [currentUser?.id]);
+    setCurrentUser(null);
+    setUsers([]);
+    setItems([]);
+    setDetailItem(null);
+    setAlert(null);
+    setAuthNotice(null);
+    hasLoadedSyncOnceRef.current = false;
+    prevItemIdsRef.current = new Set();
+  }, []);
 
-  // Create item (inline form on Files tab)
+  // Create item via backend proxy
   const handleCreateItem = useCallback(
     async (payload: ItemFormPayload): Promise<boolean> => {
       if (!currentUser) return false;
       setUploadSubmitting(true);
       setUploadStep(null);
-      let uploadedUrl: string | null = null;
 
       try {
         let fileUrl: string | null = null;
@@ -437,57 +357,47 @@ export default function App() {
 
         if (payload.selectedFile) {
           setUploadStep('Uploading file...');
-          const uploaded = await uploadFileToBucket(payload.selectedFile, 'items');
-          uploadedUrl = uploaded.publicUrl;
-          fileUrl = uploaded.publicUrl;
+          const uploaded = await uploadFileProxy(payload.selectedFile, 'items');
+          fileUrl = uploaded.fileUrl;
           fileName = uploaded.fileName;
         }
 
         setUploadStep('Saving item...');
-        const { data, error } = await supabase
-          .from('app_items')
-          .insert({
-            title: payload.title,
-            description: payload.description || null,
-            file_url: fileUrl,
-            file_name: fileName,
-            created_by: currentUser.username,
-          })
-          .select('id, title, description, file_url, file_name, created_by, created_at')
-          .single();
+        const created = await createItemApi({
+          title: payload.title,
+          description: payload.description || null,
+          file_url: fileUrl,
+          file_name: fileName,
+        });
 
-        if (error) {
-          if (uploadedUrl) await deleteFileFromBucket(uploadedUrl);
-          throw error;
-        }
-
-        if (data) {
-          const created = data as AppItem;
-          setItems((prev) =>
-            prev.some((r) => r.id === created.id) ? prev : [created, ...prev]
-          );
-          triggerFlash(created.id);
-        }
+        setItems((prev) =>
+          prev.some((r) => r.id === created.id) ? prev : [created, ...prev]
+        );
+        prevItemIdsRef.current.add(created.id);
+        triggerFlash(created.id);
         addToast('success', 'Uploaded and synced live.');
         return true;
       } catch (err) {
-        setAlert(interpretSupabaseError(err, 'Uploading item'));
+        if (err instanceof ApiError && err.code === 'BLOCKED') {
+          forceLogout('Your account has been blocked by the Admin');
+          return false;
+        }
+        setAlert(interpretApiError(err, 'Uploading item'));
         return false;
       } finally {
         setUploadSubmitting(false);
         setUploadStep(null);
       }
     },
-    [currentUser, triggerFlash, addToast]
+    [currentUser, triggerFlash, addToast, forceLogout]
   );
 
-  // Edit existing item via ItemModal
+  // Edit existing item via backend proxy
   const handleSaveEditItem = useCallback(
     async (payload: ItemFormPayload) => {
       if (!editingItem) return;
       setEditSubmitting(true);
       setUploadStep(null);
-      let uploadedUrl: string | null = null;
 
       try {
         let nextFileUrl = editingItem.file_url;
@@ -495,9 +405,8 @@ export default function App() {
 
         if (payload.selectedFile) {
           setUploadStep('Uploading file...');
-          const uploaded = await uploadFileToBucket(payload.selectedFile, 'items');
-          uploadedUrl = uploaded.publicUrl;
-          nextFileUrl = uploaded.publicUrl;
+          const uploaded = await uploadFileProxy(payload.selectedFile, 'items');
+          nextFileUrl = uploaded.fileUrl;
           nextFileName = uploaded.fileName;
         } else if (payload.removeExistingFile) {
           nextFileUrl = null;
@@ -505,87 +414,73 @@ export default function App() {
         }
 
         setUploadStep('Saving...');
-        const oldUrl = editingItem.file_url;
-        const { data, error } = await supabase
-          .from('app_items')
-          .update({
-            title: payload.title,
-            description: payload.description || null,
-            file_url: nextFileUrl,
-            file_name: nextFileName,
-          })
-          .eq('id', editingItem.id)
-          .select('id, title, description, file_url, file_name, created_by, created_at')
-          .single();
+        const updated = await updateItemApi(editingItem.id, {
+          title: payload.title,
+          description: payload.description || null,
+          file_url: nextFileUrl,
+          file_name: nextFileName,
+        });
 
-        if (error) {
-          if (uploadedUrl) await deleteFileFromBucket(uploadedUrl);
-          throw error;
-        }
-
-        if (oldUrl && oldUrl !== nextFileUrl) {
-          await deleteFileFromBucket(oldUrl);
-        }
-
-        if (data) {
-          const updated = data as AppItem;
-          setItems((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-          setDetailItem((prev) => (prev?.id === updated.id ? updated : prev));
-          triggerFlash(updated.id);
-        }
-
+        setItems((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        setDetailItem((prev) => (prev?.id === updated.id ? updated : prev));
+        triggerFlash(updated.id);
         setEditModalOpen(false);
         setEditingItem(null);
         addToast('success', 'Item updated.');
       } catch (err) {
-        setAlert(interpretSupabaseError(err, 'Updating item'));
+        if (err instanceof ApiError && err.code === 'BLOCKED') {
+          forceLogout('Your account has been blocked by the Admin');
+          return;
+        }
+        setAlert(interpretApiError(err, 'Updating item'));
       } finally {
         setEditSubmitting(false);
         setUploadStep(null);
       }
     },
-    [editingItem, triggerFlash, addToast]
+    [editingItem, triggerFlash, addToast, forceLogout]
   );
 
-  // Delete item + corresponding file in `app-files`
+  // Delete item via backend proxy
   const handleConfirmDelete = useCallback(
     async (item: AppItem) => {
       setDeletingBusy(true);
       try {
-        const { error } = await supabase.from('app_items').delete().eq('id', item.id);
-        if (error) throw error;
-
+        await deleteItemApi(item.id);
         setItems((prev) => prev.filter((r) => r.id !== item.id));
+        prevItemIdsRef.current.delete(item.id);
         setDetailItem((prev) => (prev?.id === item.id ? null : prev));
-
-        if (item.file_url) {
-          const storageRes = await deleteFileFromBucket(item.file_url);
-          if (storageRes.error) {
-            addToast(
-              'error',
-              `Item deleted, but file cleanup failed: ${storageRes.error.message}`
-            );
-          } else {
-            addToast('success', 'Item and linked file deleted.');
-          }
-        } else {
-          addToast('success', 'Item deleted.');
-        }
-
         setDeletingTarget(null);
+        addToast('success', item.file_url ? 'Item and linked file deleted.' : 'Item deleted.');
       } catch (err) {
-        setAlert(interpretSupabaseError(err, 'Deleting item'));
+        if (err instanceof ApiError && err.code === 'BLOCKED') {
+          forceLogout('Your account has been blocked by the Admin');
+          return;
+        }
+        setAlert(interpretApiError(err, 'Deleting item'));
       } finally {
         setDeletingBusy(false);
       }
     },
-    [addToast]
+    [addToast, forceLogout]
   );
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#090c10] text-slate-400 text-sm">
+        Loading workspace...
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return (
       <>
-        <AuthScreen onAuthenticated={handleAuthenticated} />
+        <AuthScreen
+          externalNotice={authNotice}
+          onClearExternalNotice={() => setAuthNotice(null)}
+          onAuthenticated={handleAuthenticated}
+        />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -604,19 +499,26 @@ export default function App() {
       {/* Persistent Top Header Bar */}
       <header className="sticky top-0 z-30 h-16 bg-[#0d121a]/95 backdrop-blur-md border-b border-slate-800/90">
         <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
-          {/* Top Left: Logged-in User Avatar + Name */}
+          {/* Top Left: Logged-in User Avatar + Name (+ subtle Admin label) */}
           <button
             type="button"
             onClick={() => setActiveTab('home')}
             className="flex items-center gap-3 min-w-0 text-left group"
           >
             <Avatar name={currentUser.username} src={currentUser.avatar_url} size="sm" />
-            <span className="font-display text-sm sm:text-base font-semibold text-slate-100 group-hover:text-emerald-400 transition-colors truncate">
-              {currentUser.username}
-            </span>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-display text-sm sm:text-base font-semibold text-slate-100 group-hover:text-emerald-400 transition-colors truncate">
+                {currentUser.username}
+              </span>
+              {currentUser.is_admin && (
+                <span className="hidden sm:inline text-xs font-medium text-emerald-400 whitespace-nowrap shrink-0">
+                  Admin
+                </span>
+              )}
+            </div>
           </button>
 
-          {/* Top Right: Live Online Badge + Account Dropdown */}
+          {/* Top Right: Live Online Count + Account Dropdown */}
           <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
             <button
               type="button"
@@ -628,7 +530,7 @@ export default function App() {
                 <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60 animate-ping" />
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
               </span>
-              <span>{onlineCount} Online</span>
+              <span>{onlineUserIds.size} Online</span>
             </button>
 
             <div className="relative" ref={accountMenuRef}>
@@ -646,14 +548,36 @@ export default function App() {
               {accountMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 mt-2 w-48 rounded-xl border border-slate-800 bg-[#11161f] shadow-2xl shadow-black/50 py-1.5 z-50 animate-fade-in"
+                  className="absolute right-0 mt-2 w-52 rounded-xl border border-slate-800 bg-[#11161f] shadow-2xl shadow-black/50 py-1.5 z-50 animate-fade-in"
                 >
                   <div className="px-3.5 py-2 border-b border-slate-800/80 mb-1">
                     <p className="text-xs font-semibold text-slate-100 truncate">
                       {currentUser.username}
                     </p>
-                    <p className="text-[11px] text-emerald-400 mt-0.5">Active now</p>
+                    <p className="text-[11px] text-emerald-400 mt-0.5">
+                      {currentUser.is_admin ? 'Admin · Active' : 'Active now'}
+                    </p>
                   </div>
+
+                  {currentUser.is_admin && (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        setActiveTab('setting');
+                        window.setTimeout(() => {
+                          document
+                            .getElementById('admin-control')
+                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        }, 60);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-medium text-emerald-400 hover:bg-slate-800/80 transition-colors"
+                    >
+                      <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                      Admin Control
+                    </button>
+                  )}
 
                   <button
                     role="menuitem"
@@ -717,7 +641,7 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Main Content Area */}
+      {/* Main Content */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
         {alert && (
           <AlertBanner
@@ -725,8 +649,7 @@ export default function App() {
             onDismiss={() => setAlert(null)}
             onRetry={() => {
               setAlert(null);
-              void fetchUsers(false);
-              void fetchItems(false);
+              void runSync(false);
             }}
             onOpenSettings={() => setActiveTab('setting')}
           />
@@ -735,7 +658,7 @@ export default function App() {
         {activeTab === 'home' && (
           <HomeUsersView
             users={users}
-            onlineUserIds={presenceUserIds}
+            onlineUserIds={onlineUserIds}
             currentUserId={currentUser.id}
             loading={usersLoading}
           />
@@ -766,15 +689,21 @@ export default function App() {
 
         {activeTab === 'setting' && (
           <SettingsModulesView
+            currentUser={currentUser}
+            users={users}
+            settings={settings}
             diagnostics={diagnostics}
             checkingDiagnostics={checkingDiagnostics}
-            realtimeStatus={realtimeStatus}
+            syncStatus={syncStatus}
             onRunDiagnostics={handleRunDiagnostics}
+            onUsersChange={setUsers}
+            onSettingsChange={setSettings}
+            onAlert={(nextAlert) => setAlert(nextAlert)}
+            onToast={addToast}
           />
         )}
       </main>
 
-      {/* Edit Modal for Files Tab */}
       <ItemModal
         open={editModalOpen}
         mode="edit"
@@ -791,7 +720,6 @@ export default function App() {
         onSubmit={handleSaveEditItem}
       />
 
-      {/* Item / File Preview Modal */}
       <ItemDetailModal
         item={detailItem}
         author={authorForDetail}
@@ -803,7 +731,6 @@ export default function App() {
         onDelete={(item) => setDeletingTarget(item)}
       />
 
-      {/* Delete Confirmation Modal */}
       <DeleteConfirmModal
         item={deletingTarget}
         deleting={deletingBusy}

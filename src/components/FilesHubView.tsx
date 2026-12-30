@@ -17,7 +17,7 @@ import {
   FileText,
 } from 'lucide-react';
 import type { AppItem, AppUser } from '../types';
-import { isSafeHttpUrl, MAX_FILE_SIZE_BYTES, STORAGE_BUCKET, validateFileSize } from '../lib/supabase';
+import { isSafeAssetUrl, MAX_FILE_SIZE_BYTES, validateFileSize } from '../lib/api';
 import { formatFileSize, formatRelativeTime, truncateMiddle } from '../lib/utils';
 import { Avatar } from './Avatar';
 import { FilePreview } from './FilePreview';
@@ -74,7 +74,7 @@ export function FilesHubView({
   }, [users]);
 
   const filesCount = useMemo(
-    () => items.filter((item) => isSafeHttpUrl(item.file_url)).length,
+    () => items.filter((item) => isSafeAssetUrl(item.file_url)).length,
     [items]
   );
 
@@ -159,8 +159,7 @@ export function FilesHubView({
           Files & Shared Records
         </h1>
         <p className="text-sm text-slate-400 mt-1 tabular-nums">
-          {items.length} items · {filesCount} files stored in{' '}
-          <span className="font-mono text-xs text-slate-300">{STORAGE_BUCKET}</span> · Max 10 MB per upload
+          {items.length} items · {filesCount} files stored securely · Max 10 MB per upload
         </p>
       </div>
 
@@ -410,7 +409,12 @@ export function FilesHubView({
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {filteredItems.map((item) => {
-                  const safeUrl = isSafeHttpUrl(item.file_url) ? item.file_url : null;
+                  const safeUrl = isSafeAssetUrl(item.file_url) ? item.file_url : null;
+                  const downloadUrl = safeUrl
+                    ? safeUrl.startsWith('/api/files/')
+                      ? `${safeUrl}?download=1`
+                      : safeUrl
+                    : null;
                   const authorName = item.created_by || 'Anonymous';
                   const author = userByName.get(authorName.toLowerCase());
                   const isFlashed = flashedIds.has(item.id);
@@ -496,7 +500,7 @@ export function FilesHubView({
                                 )}
                               </button>
                               <a
-                                href={safeUrl}
+                                href={downloadUrl || safeUrl}
                                 download={item.file_name || true}
                                 target="_blank"
                                 rel="noopener noreferrer"
@@ -535,7 +539,7 @@ export function FilesHubView({
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredItems.map((item) => {
-            const safeUrl = isSafeHttpUrl(item.file_url) ? item.file_url : null;
+            const safeUrl = isSafeAssetUrl(item.file_url) ? item.file_url : null;
             const authorName = item.created_by || 'Anonymous';
             const author = userByName.get(authorName.toLowerCase());
             const isFlashed = flashedIds.has(item.id);

@@ -15,14 +15,21 @@ export interface AppUser {
   username: string;
   avatar_url: string | null;
   theme_preference: ThemePreference;
-  is_online?: boolean;
-  created_at?: string | null;
+  is_online: boolean;
+  is_admin: boolean;
+  is_blocked: boolean;
+  created_at: string | null;
 }
 
-export type RealtimeStatus =
+export interface SystemSettings {
+  id: number;
+  allow_login: boolean;
+  allow_register: boolean;
+}
+
+export type SyncStatus =
   | 'connecting'
   | 'connected'
-  | 'reconnecting'
   | 'offline'
   | 'error';
 
@@ -31,13 +38,17 @@ export type WorkspaceView = 'home' | 'files' | 'chat' | 'project' | 'setting';
 export type FileCategory = 'all' | 'image' | 'document' | 'media' | 'other';
 
 export type ErrorKind =
+  | 'not_configured'
   | 'paused'
   | 'network'
+  | 'blocked'
+  | 'login_paused'
+  | 'register_closed'
   | 'table_missing'
   | 'bucket_missing'
   | 'rls'
   | 'file_size'
-  | 'realtime'
+  | 'forbidden'
   | 'validation'
   | 'unknown';
 
@@ -59,6 +70,7 @@ export interface DiagnosticCheck {
 export interface ConnectionDiagnostics {
   usersTable: DiagnosticCheck;
   itemsTable: DiagnosticCheck;
+  settingsTable: DiagnosticCheck;
   storageBucket: DiagnosticCheck;
   overallPingMs: number | null;
   lastCheckedAt: string | null;
@@ -68,10 +80,4 @@ export interface ToastMessage {
   id: string;
   type: 'success' | 'info' | 'error';
   message: string;
-}
-
-export interface LiveEventMeta {
-  type: 'INSERT' | 'UPDATE' | 'DELETE';
-  title: string;
-  timestamp: string;
 }

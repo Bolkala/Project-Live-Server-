@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { isSafeHttpUrl } from '../lib/supabase';
+import { isSafeAssetUrl } from '../lib/api';
 import { getInitials } from '../lib/utils';
 
 export const AVATAR_COLOR_PRESETS = [
@@ -54,7 +54,7 @@ export function Avatar({ name, src, size = 'sm', className = '' }: AvatarProps) 
     setHasError(false);
   }, [src]);
 
-  const validSrc = isSafeHttpUrl(src) && !hasError ? src : null;
+  const validSrc = isSafeAssetUrl(src) && !hasError ? src : null;
   const presetClass = src ? PRESET_CLASS_MAP.get(src) : undefined;
   const label = name?.trim() || 'User';
 

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { FileText, Film, Music, File as FileIcon, Image as ImageIcon } from 'lucide-react';
-import { isSafeHttpUrl } from '../lib/supabase';
+import { isSafeAssetUrl } from '../lib/api';
 import {
   getFileCategory,
   getFileExtension,
@@ -27,7 +27,7 @@ export function FilePreview({
     setImgFailed(false);
   }, [fileUrl]);
 
-  const safeUrl = isSafeHttpUrl(fileUrl) ? fileUrl : null;
+  const safeUrl = isSafeAssetUrl(fileUrl) ? fileUrl : null;
   const category = getFileCategory(fileName, fileUrl);
   const ext = getFileExtension(fileName || fileUrl).toUpperCase() || 'FILE';
   const displayName = fileName || 'Attached file';

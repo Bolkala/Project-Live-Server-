@@ -13,15 +13,30 @@ import {
   Archive,
   Bell,
 } from 'lucide-react';
-import type { ConnectionDiagnostics, DiagnosticCheck, RealtimeStatus } from '../types';
-import { STORAGE_BUCKET, SUPABASE_SETUP_SQL, SUPABASE_URL } from '../lib/supabase';
+import type {
+  AppAlert,
+  AppUser,
+  ConnectionDiagnostics,
+  DiagnosticCheck,
+  SyncStatus,
+  SystemSettings,
+} from '../types';
+import { SUPABASE_SETUP_SQL } from '../lib/sqlReference';
 import { formatExactTimestamp } from '../lib/utils';
+import { AdminControlSection } from './AdminControlSection';
 
 interface SettingsModulesViewProps {
+  currentUser: AppUser;
+  users: AppUser[];
+  settings: SystemSettings;
   diagnostics: ConnectionDiagnostics | null;
   checkingDiagnostics: boolean;
-  realtimeStatus: RealtimeStatus;
+  syncStatus: SyncStatus;
   onRunDiagnostics: () => Promise<void>;
+  onUsersChange: (users: AppUser[]) => void;
+  onSettingsChange: (settings: SystemSettings) => void;
+  onAlert: (alert: AppAlert) => void;
+  onToast: (type: 'success' | 'info' | 'error', message: string) => void;
 }
 
 function StatusRow({
@@ -72,15 +87,21 @@ function StatusRow({
 }
 
 export function SettingsModulesView({
+  currentUser,
+  users,
+  settings,
   diagnostics,
   checkingDiagnostics,
-  realtimeStatus,
+  syncStatus,
   onRunDiagnostics,
+  onUsersChange,
+  onSettingsChange,
+  onAlert,
+  onToast,
 }: SettingsModulesViewProps) {
   const [sqlOpen, setSqlOpen] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
 
-  // Automatically check Database & Storage connectivity on mount
   useEffect(() => {
     void onRunDiagnostics();
   }, [onRunDiagnostics]);
@@ -99,6 +120,7 @@ export function SettingsModulesView({
     diagnostics &&
     diagnostics.usersTable.status === 'ok' &&
     diagnostics.itemsTable.status === 'ok' &&
+    diagnostics.settingsTable.status === 'ok' &&
     diagnostics.storageBucket.status === 'ok';
 
   return (
@@ -108,11 +130,24 @@ export function SettingsModulesView({
           Settings
         </h1>
         <p className="text-sm text-slate-400 mt-1">
-          Supabase connection diagnostics and workspace configuration
+          Connection diagnostics{currentUser.is_admin ? ', admin access controls,' : ''} and workspace modules
         </p>
       </div>
 
-      {/* 1. Connection Block (Fully Functional) */}
+      {/* Admin Control Panel (only rendered for Admins) */}
+      {currentUser.is_admin && (
+        <AdminControlSection
+          currentUser={currentUser}
+          users={users}
+          settings={settings}
+          onUsersChange={onUsersChange}
+          onSettingsChange={onSettingsChange}
+          onAlert={onAlert}
+          onToast={onToast}
+        />
+      )}
+
+      {/* 1. Connection Block (proxied via /api/diagnostics — zero URL/key exposure) */}
       <section className="rounded-xl border border-slate-800 bg-[#11161f] overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-b border-slate-800">
           <div className="flex items-start gap-3 min-w-0">
@@ -121,55 +156,60 @@ export function SettingsModulesView({
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-semibold text-slate-100">Connection</h2>
-              <p className="text-xs font-mono text-slate-400 mt-0.5 truncate">{SUPABASE_URL}</p>
+              <p className="text-xs font-mono text-slate-400 mt-0.5 truncate">
+                Serverless Backend Proxy (/api/*)
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {diagnostics && (
+          {diagnostics && (
+            <span
+              className={`inline-flex items-center gap-1.5 text-xs font-medium shrink-0 ${
+                allOk ? 'text-emerald-400' : 'text-red-400'
+              }`}
+            >
               <span
-                className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                  allOk ? 'text-emerald-400' : 'text-red-400'
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`w-2 h-2 rounded-full ${allOk ? 'bg-emerald-500' : 'bg-red-500'}`}
-                />
-                {allOk ? 'All Systems Ready' : 'Attention Needed'}
-              </span>
-            )}
-          </div>
+                aria-hidden="true"
+                className={`w-2 h-2 rounded-full ${allOk ? 'bg-emerald-500' : 'bg-red-500'}`}
+              />
+              {allOk ? 'All Systems Ready' : 'Attention Needed'}
+            </span>
+          )}
         </div>
 
         <div className="px-6 py-2 divide-y divide-slate-800/70">
           <StatusRow
-            label="public.app_users"
-            sublabel="User accounts, online status, and join timestamps"
+            label="database.app_users"
+            sublabel="Member accounts, roles, blocks, and live online state"
             check={diagnostics?.usersTable}
           />
           <StatusRow
-            label="public.app_items"
+            label="database.app_items"
             sublabel="Shared file records and notes metadata"
             check={diagnostics?.itemsTable}
           />
           <StatusRow
-            label={`storage.${STORAGE_BUCKET}`}
-            sublabel="Cloud storage bucket checked via .list()"
+            label="database.system_settings"
+            sublabel="Global login and registration access switches"
+            check={diagnostics?.settingsTable}
+          />
+          <StatusRow
+            label="storage.app-files"
+            sublabel="Cloud storage bucket checked server-side via .list()"
             check={diagnostics?.storageBucket}
           />
           <div className="flex items-center justify-between py-3.5 text-sm">
             <div>
-              <p className="font-medium text-slate-100 font-mono text-sm">realtime.channel</p>
+              <p className="font-medium text-slate-100 font-mono text-sm">sync.stream</p>
               <p className="text-xs text-slate-400 mt-0.5">
-                Live WebSocket stream for users & files
+                Live polling sync for online members, files, and admin blocks
               </p>
             </div>
             <span
               className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                realtimeStatus === 'connected'
+                syncStatus === 'connected'
                   ? 'text-emerald-400'
-                  : realtimeStatus === 'error'
+                  : syncStatus === 'error'
                     ? 'text-red-400'
                     : 'text-amber-400'
               }`}
@@ -177,22 +217,20 @@ export function SettingsModulesView({
               <span
                 aria-hidden="true"
                 className={`w-2 h-2 rounded-full ${
-                  realtimeStatus === 'connected'
+                  syncStatus === 'connected'
                     ? 'bg-emerald-500'
-                    : realtimeStatus === 'error'
+                    : syncStatus === 'error'
                       ? 'bg-red-500'
                       : 'bg-amber-500'
                 }`}
               />
-              {realtimeStatus === 'connected'
+              {syncStatus === 'connected'
                 ? 'Live'
-                : realtimeStatus === 'connecting'
+                : syncStatus === 'connecting'
                   ? 'Connecting'
-                  : realtimeStatus === 'reconnecting'
-                    ? 'Reconnecting'
-                    : realtimeStatus === 'offline'
-                      ? 'Offline'
-                      : 'Error'}
+                  : syncStatus === 'offline'
+                    ? 'Offline'
+                    : 'Error'}
             </span>
           </div>
         </div>
@@ -225,7 +263,7 @@ export function SettingsModulesView({
           </button>
         </div>
 
-        {/* Collapsible SQL setup helper */}
+        {/* Collapsible SQL reference */}
         <div className="border-t border-slate-800">
           <button
             type="button"
@@ -234,7 +272,7 @@ export function SettingsModulesView({
           >
             <span className="inline-flex items-center gap-2">
               <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
-              Supabase SQL Schema & Migration Reference
+              Database SQL Setup & Migration Reference
             </span>
             {sqlOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>

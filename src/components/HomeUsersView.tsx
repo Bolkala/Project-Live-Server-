@@ -165,6 +165,16 @@ export function HomeUsersView({
                       <p className="text-sm font-semibold text-slate-100 truncate">
                         {user.username}
                       </p>
+                      {user.is_admin && (
+                        <span className="text-xs font-medium text-emerald-400 shrink-0">
+                          Admin
+                        </span>
+                      )}
+                      {user.is_blocked && (
+                        <span className="text-xs font-medium text-red-400 shrink-0">
+                          Blocked
+                        </span>
+                      )}
                       {isSelf && (
                         <span className="text-xs text-slate-400 shrink-0">You</span>
                       )}
