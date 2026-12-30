@@ -29,7 +29,7 @@ export class ApiError extends Error {
 }
 
 export const PREVIEW_MODE_MESSAGE =
-  'Preview Mode — Connect via Netlify deployment to test live database.';
+  'Live backend is hosted on Netlify — please deploy to Netlify to log in or register.';
 
 export function isPreviewModeError(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
@@ -37,6 +37,7 @@ export function isPreviewModeError(err: unknown): boolean {
     err.status === 404 ||
     err.status === 503 ||
     err.code === 'NOT_CONFIGURED' ||
+    err.code === 'NON_JSON_RESPONSE' ||
     err.code === 'NETWORK_ERROR'
   );
 }
@@ -92,17 +93,37 @@ async function apiRequest<T>(
   }
 
   const contentType = response.headers.get('content-type') || '';
-  const data = contentType.includes('application/json')
-    ? await response.json().catch(() => ({}))
-    : {};
+  const isJson = contentType.includes('application/json');
+
+  if (!isJson) {
+    // Non-JSON response (e.g. HTML 404 or SPA fallback in AI Studio preview where Netlify Functions aren't running)
+    if (response.status === 404 || response.status === 200 || !response.ok) {
+      throw new ApiError(
+        PREVIEW_MODE_MESSAGE,
+        response.status === 200 ? 404 : response.status,
+        'NON_JSON_RESPONSE'
+      );
+    }
+    throw new ApiError(PREVIEW_MODE_MESSAGE, response.status, 'NON_JSON_RESPONSE');
+  }
+
+  let data: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = await response.json();
+    if (parsed && typeof parsed === 'object') {
+      data = parsed as Record<string, unknown>;
+    }
+  } catch {
+    throw new ApiError(PREVIEW_MODE_MESSAGE, response.status, 'NON_JSON_RESPONSE');
+  }
 
   if (!response.ok) {
     const message =
-      (data && typeof data.error === 'string' && data.error) ||
+      (typeof data.error === 'string' && data.error) ||
       (response.status === 413
         ? 'File is too large for the serverless upload limit.'
         : `Request failed (${response.status}).`);
-    const code = (data && typeof data.code === 'string' && data.code) || 'API_ERROR';
+    const code = (typeof data.code === 'string' && data.code) || 'API_ERROR';
     throw new ApiError(message, response.status, code);
   }
 
@@ -148,6 +169,9 @@ export async function registerAccount(params: {
     method: 'POST',
     body: params,
   });
+  if (!res?.user?.id) {
+    throw new ApiError(PREVIEW_MODE_MESSAGE, 404, 'NON_JSON_RESPONSE');
+  }
   if (res.token) setMemorySessionToken(res.token);
   return res.user;
 }
@@ -157,6 +181,9 @@ export async function loginAccount(username: string, password: string): Promise<
     method: 'POST',
     body: { username, password },
   });
+  if (!res?.user?.id) {
+    throw new ApiError(PREVIEW_MODE_MESSAGE, 404, 'NON_JSON_RESPONSE');
+  }
   if (res.token) setMemorySessionToken(res.token);
   return res.user;
 }

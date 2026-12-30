@@ -51,15 +51,25 @@ async function extractErrorMessage(res) {
   }
 }
 
+function buildSupabaseHeaders(apiKey, extra = {}) {
+  const headers = {
+    apikey: apiKey,
+    ...extra,
+  };
+  // Supabase opaque keys (e.g. sb_publishable_...) must NOT be sent as Bearer JWTs.
+  if (typeof apiKey === 'string' && apiKey.startsWith('eyJ')) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
 async function sbRest(cfg, pathAndQuery, options = {}) {
   const url = `${cfg.baseUrl}/rest/v1/${pathAndQuery.replace(/^\/+/, '')}`;
-  const headers = {
-    apikey: cfg.apiKey,
-    Authorization: `Bearer ${cfg.apiKey}`,
+  const headers = buildSupabaseHeaders(cfg.apiKey, {
     Accept: 'application/json',
     ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...(options.headers || {}),
-  };
+  });
 
   const start = performance.now();
   const res = await fetch(url, {
@@ -105,13 +115,11 @@ async function sbStorageUpload(cfg, storagePath, buffer, contentType) {
   const url = `${cfg.baseUrl}/storage/v1/object/${STORAGE_BUCKET}/${encodedPath}`;
   const res = await fetch(url, {
     method: 'POST',
-    headers: {
-      apikey: cfg.apiKey,
-      Authorization: `Bearer ${cfg.apiKey}`,
+    headers: buildSupabaseHeaders(cfg.apiKey, {
       'Content-Type': contentType || 'application/octet-stream',
       'Cache-Control': '3600',
       'x-upsert': 'false',
-    },
+    }),
     body: buffer,
   });
 
@@ -130,10 +138,7 @@ async function sbStorageDownload(cfg, storagePath) {
   const url = `${cfg.baseUrl}/storage/v1/object/${STORAGE_BUCKET}/${encodedPath}`;
   const res = await fetch(url, {
     method: 'GET',
-    headers: {
-      apikey: cfg.apiKey,
-      Authorization: `Bearer ${cfg.apiKey}`,
-    },
+    headers: buildSupabaseHeaders(cfg.apiKey),
   });
 
   if (!res.ok) {
@@ -159,11 +164,9 @@ async function sbStorageRemove(cfg, paths) {
   const url = `${cfg.baseUrl}/storage/v1/object/${STORAGE_BUCKET}`;
   const res = await fetch(url, {
     method: 'DELETE',
-    headers: {
-      apikey: cfg.apiKey,
-      Authorization: `Bearer ${cfg.apiKey}`,
+    headers: buildSupabaseHeaders(cfg.apiKey, {
       'Content-Type': 'application/json',
-    },
+    }),
     body: JSON.stringify({ prefixes: cleanPaths }),
   });
 
@@ -179,11 +182,9 @@ async function sbStorageList(cfg, prefix = '', limit = 5) {
   const start = performance.now();
   const res = await fetch(url, {
     method: 'POST',
-    headers: {
-      apikey: cfg.apiKey,
-      Authorization: `Bearer ${cfg.apiKey}`,
+    headers: buildSupabaseHeaders(cfg.apiKey, {
       'Content-Type': 'application/json',
-    },
+    }),
     body: JSON.stringify({
       prefix,
       limit,

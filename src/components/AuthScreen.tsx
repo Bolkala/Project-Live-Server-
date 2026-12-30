@@ -133,6 +133,7 @@ export function AuthScreen({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg(null);
     onClearExternalNotice?.();
     setSubmitting(true);
@@ -157,7 +158,7 @@ export function AuthScreen({
       if (isPreviewModeError(err)) {
         setPreviewMode(true);
         setBackendError(null);
-        setErrorMsg(null);
+        setErrorMsg(PREVIEW_MODE_MESSAGE);
       } else {
         const parsed = interpretApiError(
           err,
@@ -237,14 +238,14 @@ export function AuthScreen({
             </button>
           </div>
 
-          {/* Single-line AI Studio preview mode notice */}
+          {/* AI Studio preview / non-JSON backend fallback alert */}
           {previewMode && (
             <div
-              role="status"
-              className="mb-4 flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-700/80 bg-[#090c10] text-slate-300 text-xs whitespace-nowrap overflow-hidden"
+              role="alert"
+              className="mb-4 flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border border-amber-800/70 bg-amber-950/35 text-amber-200 text-xs leading-relaxed"
             >
-              <Info className="w-3.5 h-3.5 shrink-0 text-amber-400" aria-hidden="true" />
-              <span className="truncate">{PREVIEW_MODE_MESSAGE}</span>
+              <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" aria-hidden="true" />
+              <span className="break-words">{PREVIEW_MODE_MESSAGE}</span>
             </div>
           )}
 
@@ -404,7 +405,7 @@ export function AuthScreen({
 
               <button
                 type="submit"
-                disabled={submitting || uploadingAvatar || bootLoading}
+                disabled={submitting || uploadingAvatar}
                 className="w-full mt-2 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors disabled:opacity-60"
               >
                 {submitting && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
